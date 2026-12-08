@@ -27,6 +27,10 @@ func (c *Client) CheckSession(ctx context.Context) error {
 		return ErrSessionExpired
 	}
 
+	if res.statusCode >= http.StatusInternalServerError {
+		return c.scrubber.ScrubError(fmt.Errorf("check session failed with status %d", res.statusCode))
+	}
+
 	if isInteractiveChallenge(res.body) {
 		return ErrInteractiveChallenge
 	}
@@ -37,10 +41,6 @@ func (c *Client) CheckSession(ctx context.Context) error {
 
 	if res.statusCode == http.StatusOK && isAuthenticatedPage(res.body) {
 		return nil
-	}
-
-	if res.statusCode >= http.StatusInternalServerError {
-		return c.scrubber.ScrubError(fmt.Errorf("check session failed with status %d", res.statusCode))
 	}
 
 	return ErrSessionExpired

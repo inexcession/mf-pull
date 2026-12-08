@@ -64,7 +64,7 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 		}
 	}
 
-	if isInteractiveChallenge(res.body) {
+	if res.statusCode < http.StatusInternalServerError && isInteractiveChallenge(res.body) {
 		return RefreshAck{}, ErrInteractiveChallenge
 	}
 

@@ -214,6 +214,37 @@ func TestCheckSession(t *testing.T) {
 			t.Fatalf("CheckSession() error = %v, want %v", err, ErrInteractiveChallenge)
 		}
 	})
+
+	t.Run("502 Bad Gateway mentioning CAPTCHA returns service error", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><p>If this persists, contact support (no CAPTCHA needed).</p></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: srv.URL},
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		err = c.CheckSession(t.Context())
+		if err == nil {
+			t.Fatal("CheckSession() error = nil, want non-nil service error")
+		}
+		if errors.Is(err, ErrInteractiveChallenge) {
+			t.Fatalf("CheckSession() error = %v, should not be ErrInteractiveChallenge", err)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("CheckSession() error = %v, should not be ErrSessionExpired", err)
+		}
+		if !strings.Contains(err.Error(), "502") {
+			t.Fatalf("CheckSession() error = %v, want status 502", err)
+		}
+	})
 }
 
 func TestSignIn_FullFlowWithTOTPAndCookieRotation(t *testing.T) {
@@ -855,6 +886,45 @@ func TestRequestBulkRefresh(t *testing.T) {
 		_, err = c.RequestBulkRefresh(t.Context())
 		if !errors.Is(err, ErrInteractiveChallenge) {
 			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrInteractiveChallenge)
+		}
+	})
+
+	t.Run("200 OK containing interactive challenge", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body data-mf-challenge="true">Please verify you are human (captcha)</body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrInteractiveChallenge) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrInteractiveChallenge)
+		}
+	})
+
+	t.Run("502 Bad Gateway mentioning CAPTCHA returns ErrUnacknowledgedRefresh", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><p>If your browser failed a CAPTCHA or upstream check, please try again later.</p></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrInteractiveChallenge) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrInteractiveChallenge", err)
 		}
 	})
 

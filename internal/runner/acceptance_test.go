@@ -147,6 +147,7 @@ const (
 	refreshHTMLNoticeBankLogin200
 	refreshChallenge202
 	refreshRelativeSignInForm200
+	refreshGatewayCAPTCHA502
 )
 
 type fakeMFServer struct {
@@ -615,6 +616,12 @@ func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `<html><body><form action="sign_in/password" method="post"><input type="password" name="password"></form></body></html>`)
+		return
+
+	case refreshGatewayCAPTCHA502:
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusBadGateway)
+		_, _ = io.WriteString(w, `<html><head><title>502 Bad Gateway</title></head><body><h1>502 Bad Gateway</h1><p>If your browser failed a CAPTCHA or upstream check, please try again later.</p></body></html>`)
 		return
 
 	case refreshRedirect307:
@@ -1981,6 +1988,68 @@ func TestAcceptance_RelativeSignInFormActionFromRefreshBlocksSameDayRerun(t *tes
 	}
 	if signInGets != 0 || pwPosts != 0 || totpPosts != 0 {
 		t.Fatalf("unexpected reauthentication requests: get=%d pw=%d totp=%d", signInGets, pwPosts, totpPosts)
+	}
+
+	rec, loadErr := h.store.LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord: %v", loadErr)
+	}
+	if rec == nil || rec.Status != state.StatusOutcomeUnknown {
+		t.Fatalf("persisted record = %+v, want StatusOutcomeUnknown", rec)
+	}
+	if rec.LastErrorCategory != "unacknowledged_refresh" {
+		t.Fatalf("LastErrorCategory = %q, want %q", rec.LastErrorCategory, "unacknowledged_refresh")
+	}
+
+	// Same-day rerun stays blocked and sends 0 additional POSTs.
+	h.clk.Advance(time.Hour)
+	r2 := h.newRunner(t, nil)
+	res2, err2 := r2.Run(t.Context())
+	if !errors.Is(err2, ErrOutcomeUnknown) {
+		t.Fatalf("2nd Run error = %v, want %v", err2, ErrOutcomeUnknown)
+	}
+	if res2.Outcome != OutcomeBlockedUnknown {
+		t.Fatalf("2nd Run Outcome = %q, want %q", res2.Outcome, OutcomeBlockedUnknown)
+	}
+
+	h.srv.mu.Lock()
+	postsAfterR2 := h.srv.postCalls
+	h.srv.mu.Unlock()
+	if postsAfterR2 != 1 {
+		t.Fatalf("postCalls after 2nd Run = %d, want 1", postsAfterR2)
+	}
+}
+
+func TestAcceptance_Gateway502MentioningCAPTCHABlocksSameDayRerun(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := newAcceptanceHarness(t, start)
+	const initialCookie = "saved-cookie-gateway-502-captcha"
+	h.srv.SetValidSession(initialCookie)
+	h.srv.SetRefreshBehavior(refreshGatewayCAPTCHA502)
+	seedCookie(t, h, initialCookie)
+
+	r1 := h.newRunner(t, nil)
+	res1, err1 := r1.Run(t.Context())
+	if !errors.Is(err1, ErrOutcomeUnknown) {
+		t.Fatalf("1st Run error = %v, want %v", err1, ErrOutcomeUnknown)
+	}
+	if !errors.Is(err1, mfclient.ErrUnacknowledgedRefresh) {
+		t.Fatalf("1st Run error = %v, want wrapped %v", err1, mfclient.ErrUnacknowledgedRefresh)
+	}
+	if errors.Is(err1, mfclient.ErrInteractiveChallenge) {
+		t.Fatalf("1st Run error = %v, should not wrap ErrInteractiveChallenge", err1)
+	}
+	if res1.Outcome != OutcomeBlockedUnknown {
+		t.Fatalf("1st Run Outcome = %q, want %q", res1.Outcome, OutcomeBlockedUnknown)
+	}
+
+	h.srv.mu.Lock()
+	postsAfterR1 := h.srv.postCalls
+	h.srv.mu.Unlock()
+	if postsAfterR1 != 1 {
+		t.Fatalf("postCalls after 1st Run = %d, want 1", postsAfterR1)
 	}
 
 	rec, loadErr := h.store.LoadRefreshRecord()
