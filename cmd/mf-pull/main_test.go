@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,6 +17,7 @@ import (
 	"time"
 
 	"mf-pull/internal/clock"
+	"mf-pull/internal/mfclient"
 	"mf-pull/internal/runner"
 	"mf-pull/internal/state"
 	"mf-pull/internal/totp"
@@ -452,6 +454,312 @@ func TestImportSession(t *testing.T) {
 			t.Errorf("cookies.json should not be created when importing directory")
 		}
 	})
+
+	t.Run("browser export normalizes metadata and enforces hostOnly in mfclient", func(t *testing.T) {
+		stateDir := t.TempDir()
+		futureExp := time.Date(2030, 1, 2, 3, 4, 5, 0, time.UTC)
+		browserJSON := `[
+			{
+				"name": "mf_session",
+				"value": "` + testCookie + `",
+				"domain": "app.example.test",
+				"path": "/",
+				"hostOnly": true,
+				"httpOnly": true,
+				"secure": true,
+				"sameSite": "lax",
+				"expirationDate": 1893553445,
+				"session": false,
+				"storeId": "0",
+				"id": 1,
+				"firstPartyDomain": "",
+				"partitionKey": null
+			}
+		]`
+
+		var stdout, stderr bytes.Buffer
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir},
+			strings.NewReader(browserJSON),
+			&stdout,
+			&stderr,
+		)
+		if code != exitSuccess {
+			t.Fatalf("import-session browser export exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+		if strings.Contains(stdout.String()+stderr.String(), testCookie) {
+			t.Fatalf("output unexpectedly leaked cookie value")
+		}
+
+		rawSaved, readErr := os.ReadFile(filepath.Join(stateDir, "cookies.json"))
+		if readErr != nil {
+			t.Fatalf("read saved cookies.json: %v", readErr)
+		}
+		var savedMaps []map[string]any
+		if decErr := json.Unmarshal(rawSaved, &savedMaps); decErr != nil {
+			t.Fatalf("unmarshal saved cookies.json map: %v", decErr)
+		}
+		if len(savedMaps) != 1 {
+			t.Fatalf("saved cookies len = %d, want 1", len(savedMaps))
+		}
+		if savedMaps[0]["host_only"] != true ||
+			savedMaps[0]["http_only"] != true ||
+			savedMaps[0]["same_site"] != float64(http.SameSiteLaxMode) ||
+			savedMaps[0]["expires"] != futureExp.Format(time.RFC3339) {
+			t.Fatalf("saved cookies.json unexpected fields: %+v", savedMaps[0])
+		}
+
+		loaded, loadErr := state.NewStore(stateDir).Cookies().Load()
+		if loadErr != nil {
+			t.Fatalf("Cookies().Load: %v", loadErr)
+		}
+		if len(loaded) != 1 || !loaded[0].HostOnly || !loaded[0].HttpOnly || loaded[0].SameSite != http.SameSiteLaxMode || !loaded[0].Expires.Equal(futureExp) {
+			t.Fatalf("loaded cookies = %+v, unexpected normalized fields", loaded)
+		}
+
+		var gotAppCookies, gotSubCookies []*http.Cookie
+		rt := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			switch req.URL.Hostname() {
+			case "app.example.test":
+				gotAppCookies = req.Cookies()
+			case "sub.app.example.test":
+				gotSubCookies = req.Cookies()
+			}
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     make(http.Header),
+				Body:       io.NopCloser(strings.NewReader(`<html><body data-mf-authenticated="true"></body></html>`)),
+				Request:    req,
+			}, nil
+		})
+
+		clk := clock.NewFixed(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC))
+		appClient, clientErr := mfclient.New(mfclient.Config{
+			Endpoints:      mfclient.Endpoints{BaseURL: "https://app.example.test"},
+			HTTPClient:     &http.Client{Transport: rt},
+			Clock:          clk,
+			InitialCookies: loaded,
+		})
+		if clientErr != nil {
+			t.Fatalf("mfclient.New(app): %v", clientErr)
+		}
+		if verifyErr := appClient.CheckSession(t.Context()); verifyErr != nil {
+			t.Fatalf("CheckSession(app): %v", verifyErr)
+		}
+		if len(gotAppCookies) != 1 || gotAppCookies[0].Name != "mf_session" || gotAppCookies[0].Value != testCookie {
+			t.Fatalf("app.example.test received cookies = %+v, want mf_session", gotAppCookies)
+		}
+
+		subClient, subErr := mfclient.New(mfclient.Config{
+			Endpoints:      mfclient.Endpoints{BaseURL: "https://sub.app.example.test"},
+			HTTPClient:     &http.Client{Transport: rt},
+			Clock:          clk,
+			InitialCookies: loaded,
+		})
+		if subErr != nil {
+			t.Fatalf("mfclient.New(sub): %v", subErr)
+		}
+		if verifyErr := subClient.CheckSession(t.Context()); verifyErr != nil {
+			t.Fatalf("CheckSession(sub): %v", verifyErr)
+		}
+		if len(gotSubCookies) != 0 {
+			t.Fatalf("sub.app.example.test unexpectedly received cookies = %+v for hostOnly cookie", gotSubCookies)
+		}
+	})
+
+	t.Run("browser export with past expirationDate persists expired timestamp and filters in mfclient", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			expJSON string
+			wantExp time.Time
+		}{
+			{
+				name:    "past unix seconds",
+				expJSON: "1700000000",
+				wantExp: time.Unix(1700000000, 0).UTC(),
+			},
+			{
+				name:    "unix epoch zero",
+				expJSON: "0",
+				wantExp: time.Unix(0, 0).UTC(),
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				stateDir := t.TempDir()
+				payload := `[{"name":"expired_cookie","value":"stale-val","domain":"app.example.test","path":"/","expirationDate":` + tc.expJSON + `}]`
+
+				var stdout, stderr bytes.Buffer
+				code := runWithIO(
+					t.Context(),
+					[]string{"import-session", "-state-dir", stateDir},
+					strings.NewReader(payload),
+					&stdout,
+					&stderr,
+				)
+				if code != exitSuccess {
+					t.Fatalf("import-session exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+				}
+
+				loaded, loadErr := state.NewStore(stateDir).Cookies().Load()
+				if loadErr != nil {
+					t.Fatalf("Cookies().Load: %v", loadErr)
+				}
+				if len(loaded) != 1 || loaded[0].Expires.IsZero() || !loaded[0].Expires.Equal(tc.wantExp) {
+					t.Fatalf("loaded cookies = %+v, want non-zero Expires=%v", loaded, tc.wantExp)
+				}
+
+				client, clientErr := mfclient.New(mfclient.Config{
+					Endpoints:      mfclient.Endpoints{BaseURL: "https://app.example.test"},
+					Clock:          clock.NewFixed(time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC)),
+					InitialCookies: loaded,
+				})
+				if clientErr != nil {
+					t.Fatalf("mfclient.New: %v", clientErr)
+				}
+				if active := client.ExportCookies(); len(active) != 0 {
+					t.Fatalf("ExportCookies() = %+v, want 0 active cookies", active)
+				}
+			})
+		}
+	})
+
+	t.Run("native StoredCookie JSON with metadata roundtrips identically", func(t *testing.T) {
+		stateDir := t.TempDir()
+		nativeCookies := []state.StoredCookie{
+			{
+				Name:     "mf_session",
+				Value:    testCookie,
+				Path:     "/accounts",
+				Domain:   "moneyforward.com",
+				HostOnly: true,
+				Expires:  time.Date(2030, 5, 6, 7, 8, 9, 0, time.UTC),
+				Secure:   true,
+				HttpOnly: true,
+				SameSite: http.SameSiteStrictMode,
+			},
+		}
+		nativeJSON, marshalErr := json.Marshal(nativeCookies)
+		if marshalErr != nil {
+			t.Fatalf("marshal native cookies: %v", marshalErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir},
+			bytes.NewReader(nativeJSON),
+			&stdout,
+			&stderr,
+		)
+		if code != exitSuccess {
+			t.Fatalf("import-session native JSON exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+
+		loaded, loadErr := state.NewStore(stateDir).Cookies().Load()
+		if loadErr != nil {
+			t.Fatalf("Cookies().Load: %v", loadErr)
+		}
+		if !slices.Equal(loaded, nativeCookies) {
+			t.Fatalf("loaded native cookies = %+v, want %+v", loaded, nativeCookies)
+		}
+	})
+
+	t.Run("rejected imports return exit code 1 and leave cookies.json intact", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			payload string
+		}{
+			{
+				name:    "non-array null",
+				payload: `null`,
+			},
+			{
+				name:    "non-array object",
+				payload: `{"name":"mf_session","value":"secret"}`,
+			},
+			{
+				name:    "invalid expirationDate string",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-1","expirationDate":"1800000000"}]`,
+			},
+			{
+				name:    "out of range expirationDate",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-2","expirationDate":1e20}]`,
+			},
+			{
+				name:    "conflicting host_only and hostOnly",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-3","host_only":true,"hostOnly":false}]`,
+			},
+			{
+				name:    "conflicting http_only and httpOnly",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-4","http_only":false,"httpOnly":true}]`,
+			},
+			{
+				name:    "conflicting same_site and sameSite",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-5","same_site":2,"sameSite":"strict"}]`,
+			},
+			{
+				name:    "unrecognized sameSite",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-6","sameSite":"bogus-value"}]`,
+			},
+			{
+				name:    "unsupported field expiresAt",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-7","expiresAt":1800000000}]`,
+			},
+			{
+				name:    "conflicting session true and expirationDate",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-8","session":true,"expirationDate":1800000000}]`,
+			},
+			{
+				name:    "conflicting expires and expirationDate",
+				payload: `[{"name":"mf_session","value":"secret-cookie-val-9","expires":"2030-01-01T00:00:00Z","expirationDate":1800000000}]`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				stateDir := t.TempDir()
+				origCookies := []state.StoredCookie{
+					{Name: "mf_session", Value: "keep-existing-cookie", Path: "/", Domain: "moneyforward.com"},
+				}
+				store := state.NewStore(stateDir)
+				if saveErr := store.Cookies().Save(origCookies); saveErr != nil {
+					t.Fatalf("Cookies().Save: %v", saveErr)
+				}
+
+				var stdout, stderr bytes.Buffer
+				code := runWithIO(
+					t.Context(),
+					[]string{"import-session", "-state-dir", stateDir},
+					strings.NewReader(tc.payload),
+					&stdout,
+					&stderr,
+				)
+				if code != exitRuntime {
+					t.Fatalf("import-session %s exit code = %d, want %d; stderr=%s", tc.name, code, exitRuntime, stderr.String())
+				}
+
+				combined := stdout.String() + stderr.String()
+				if strings.Contains(combined, "secret-cookie-val") || strings.Contains(combined, "bogus-value") {
+					t.Fatalf("rejected import leaked cookie field value in output: %s", combined)
+				}
+
+				loaded, loadErr := store.Cookies().Load()
+				if loadErr != nil {
+					t.Fatalf("Cookies().Load: %v", loadErr)
+				}
+				if !slices.Equal(loaded, origCookies) {
+					t.Fatalf("cookies.json modified after rejected import: got %+v, want %+v", loaded, origCookies)
+				}
+			})
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
 }
 
 func TestCheckLoginAndRefreshTLSServer(t *testing.T) {

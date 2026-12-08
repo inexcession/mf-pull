@@ -3,6 +3,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -10,9 +11,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -364,24 +367,15 @@ func runImportSession(ctx context.Context, cfg cliConfig, opts runOptions, logge
 		return exitRuntime
 	}
 
-	var cookies []state.StoredCookie
-	if unmarshalErr := json.Unmarshal(data, &cookies); unmarshalErr != nil || cookies == nil {
-		if unmarshalErr == nil {
-			unmarshalErr = errors.New("cookies JSON must be an array")
-		}
-		logger.ErrorContext(ctx, "decode session cookies JSON failed", slog.Any("error", scrubber.ScrubError(unmarshalErr)))
+	cookies, err := decodeImportedCookies(data)
+	if err != nil {
+		logger.ErrorContext(ctx, "decode session cookies JSON failed", slog.Any("error", scrubber.ScrubError(err)))
 		return exitRuntime
 	}
 
 	for _, c := range cookies {
 		if c.Value != "" {
 			scrubber.Add(c.Value)
-		}
-	}
-	for i, c := range cookies {
-		if strings.TrimSpace(c.Name) == "" {
-			logger.ErrorContext(ctx, "invalid session cookie: empty cookie name", slog.Int("index", i))
-			return exitRuntime
 		}
 	}
 
@@ -441,6 +435,301 @@ func readImportFile(path string, maxBytes int64) ([]byte, error) {
 		return nil, errImportTooLarge
 	}
 	return data, nil
+}
+
+var supportedCookieFields = map[string]struct{}{
+	"name":             {},
+	"value":            {},
+	"path":             {},
+	"domain":           {},
+	"host_only":        {},
+	"expires":          {},
+	"secure":           {},
+	"http_only":        {},
+	"same_site":        {},
+	"hostOnly":         {},
+	"expirationDate":   {},
+	"httpOnly":         {},
+	"sameSite":         {},
+	"session":          {},
+	"storeId":          {},
+	"id":               {},
+	"firstPartyDomain": {},
+	"partitionKey":     {},
+}
+
+func decodeImportedCookies(data []byte) ([]state.StoredCookie, error) {
+	var rawElements []json.RawMessage
+	if err := json.Unmarshal(data, &rawElements); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			return nil, errors.New("cookies JSON must be an array")
+		}
+		return nil, fmt.Errorf("invalid cookies JSON: %w", err)
+	}
+	if rawElements == nil {
+		return nil, errors.New("cookies JSON must be an array")
+	}
+
+	cookies := make([]state.StoredCookie, 0, len(rawElements))
+	for i, rawElem := range rawElements {
+		cookie, err := decodeImportedCookie(rawElem, i)
+		if err != nil {
+			return nil, err
+		}
+		cookies = append(cookies, cookie)
+	}
+	return cookies, nil
+}
+
+func decodeImportedCookie(rawElem json.RawMessage, index int) (state.StoredCookie, error) {
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(rawElem, &obj); err != nil || obj == nil {
+		return state.StoredCookie{}, fmt.Errorf("cookie at index %d must be a JSON object", index)
+	}
+
+	var unsupported []string
+	for k := range obj {
+		if _, ok := supportedCookieFields[k]; !ok {
+			unsupported = append(unsupported, k)
+		}
+	}
+	if len(unsupported) > 0 {
+		slices.Sort(unsupported)
+		return state.StoredCookie{}, fmt.Errorf("cookie at index %d contains unsupported field %q", index, unsupported[0])
+	}
+
+	var c state.StoredCookie
+	var err error
+	if raw, ok := obj["name"]; ok {
+		if c.Name, err = decodeCookieString(raw, index, "name"); err != nil {
+			return state.StoredCookie{}, err
+		}
+	}
+	if strings.TrimSpace(c.Name) == "" {
+		return state.StoredCookie{}, fmt.Errorf("cookie at index %d has empty cookie name", index)
+	}
+
+	if raw, ok := obj["value"]; ok {
+		if c.Value, err = decodeCookieString(raw, index, "value"); err != nil {
+			return state.StoredCookie{}, err
+		}
+	}
+	if raw, ok := obj["path"]; ok {
+		if c.Path, err = decodeCookieString(raw, index, "path"); err != nil {
+			return state.StoredCookie{}, err
+		}
+	}
+	if raw, ok := obj["domain"]; ok {
+		if c.Domain, err = decodeCookieString(raw, index, "domain"); err != nil {
+			return state.StoredCookie{}, err
+		}
+	}
+	if raw, ok := obj["secure"]; ok {
+		if c.Secure, err = decodeCookieBool(raw, index, "secure"); err != nil {
+			return state.StoredCookie{}, err
+		}
+	}
+
+	if c.HostOnly, err = resolveBoolPair(obj, index, "host_only", "hostOnly"); err != nil {
+		return state.StoredCookie{}, err
+	}
+	if c.HttpOnly, err = resolveBoolPair(obj, index, "http_only", "httpOnly"); err != nil {
+		return state.StoredCookie{}, err
+	}
+	if c.SameSite, err = resolveSameSite(obj, index); err != nil {
+		return state.StoredCookie{}, err
+	}
+	if c.Expires, err = resolveCookieExpiration(obj, index); err != nil {
+		return state.StoredCookie{}, err
+	}
+
+	return c, nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+func decodeCookieString(raw json.RawMessage, index int, field string) (string, error) {
+	if isJSONNull(raw) {
+		return "", fmt.Errorf("cookie at index %d field %q must be a string", index, field)
+	}
+	var val string
+	if err := json.Unmarshal(raw, &val); err != nil {
+		return "", fmt.Errorf("cookie at index %d field %q must be a string", index, field)
+	}
+	return val, nil
+}
+
+func decodeCookieBool(raw json.RawMessage, index int, field string) (bool, error) {
+	if isJSONNull(raw) {
+		return false, fmt.Errorf("cookie at index %d field %q must be a boolean", index, field)
+	}
+	var val bool
+	if err := json.Unmarshal(raw, &val); err != nil {
+		return false, fmt.Errorf("cookie at index %d field %q must be a boolean", index, field)
+	}
+	return val, nil
+}
+
+func resolveBoolPair(obj map[string]json.RawMessage, index int, nativeKey, browserKey string) (bool, error) {
+	nativeRaw, hasNative := obj[nativeKey]
+	browserRaw, hasBrowser := obj[browserKey]
+
+	var nativeVal, browserVal bool
+	var err error
+	if hasNative {
+		if nativeVal, err = decodeCookieBool(nativeRaw, index, nativeKey); err != nil {
+			return false, err
+		}
+	}
+	if hasBrowser {
+		if browserVal, err = decodeCookieBool(browserRaw, index, browserKey); err != nil {
+			return false, err
+		}
+	}
+	if hasNative && hasBrowser && nativeVal != browserVal {
+		return false, fmt.Errorf("cookie at index %d has conflicting %s and %s fields", index, nativeKey, browserKey)
+	}
+	if hasNative {
+		return nativeVal, nil
+	}
+	return browserVal, nil
+}
+
+func resolveSameSite(obj map[string]json.RawMessage, index int) (http.SameSite, error) {
+	nativeRaw, hasNative := obj["same_site"]
+	browserRaw, hasBrowser := obj["sameSite"]
+
+	var nativeVal, browserVal http.SameSite
+	var err error
+	if hasNative {
+		if nativeVal, err = decodeSameSiteInt(nativeRaw, index, "same_site"); err != nil {
+			return 0, err
+		}
+	}
+	if hasBrowser {
+		if browserVal, err = decodeBrowserSameSite(browserRaw, index); err != nil {
+			return 0, err
+		}
+	}
+	if hasNative && hasBrowser && nativeVal != browserVal {
+		return 0, fmt.Errorf("cookie at index %d has conflicting same_site and sameSite fields", index)
+	}
+	if hasNative {
+		return nativeVal, nil
+	}
+	return browserVal, nil
+}
+
+func decodeSameSiteInt(raw json.RawMessage, index int, field string) (http.SameSite, error) {
+	if isJSONNull(raw) {
+		return 0, fmt.Errorf("cookie at index %d field %q has invalid value", index, field)
+	}
+	var val int
+	if err := json.Unmarshal(raw, &val); err != nil {
+		return 0, fmt.Errorf("cookie at index %d field %q has invalid value", index, field)
+	}
+	if val < 0 || val > int(http.SameSiteNoneMode) {
+		return 0, fmt.Errorf("cookie at index %d field %q is out of range", index, field)
+	}
+	return http.SameSite(val), nil
+}
+
+func decodeBrowserSameSite(raw json.RawMessage, index int) (http.SameSite, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return 0, fmt.Errorf("cookie at index %d field %q has invalid type", index, "sameSite")
+	}
+	if trimmed[0] == '"' {
+		var str string
+		if err := json.Unmarshal(trimmed, &str); err != nil {
+			return 0, fmt.Errorf("cookie at index %d field %q must be a string or integer", index, "sameSite")
+		}
+		switch strings.ToLower(str) {
+		case "", "unspecified":
+			return 0, nil
+		case "default":
+			return http.SameSiteDefaultMode, nil
+		case "lax":
+			return http.SameSiteLaxMode, nil
+		case "strict":
+			return http.SameSiteStrictMode, nil
+		case "none", "no_restriction":
+			return http.SameSiteNoneMode, nil
+		default:
+			return 0, fmt.Errorf("cookie at index %d field %q has unrecognized value", index, "sameSite")
+		}
+	}
+	return decodeSameSiteInt(trimmed, index, "sameSite")
+}
+
+func resolveCookieExpiration(obj map[string]json.RawMessage, index int) (time.Time, error) {
+	const (
+		minUnixSeconds = -62135596800.0 // 0001-01-01T00:00:00Z
+		maxUnixSeconds = 253402300800.0 // 10000-01-01T00:00:00Z
+	)
+
+	nativeRaw, hasNative := obj["expires"]
+	browserRaw, hasBrowser := obj["expirationDate"]
+
+	var nativeExpires time.Time
+	if hasNative && !isJSONNull(nativeRaw) {
+		if err := json.Unmarshal(nativeRaw, &nativeExpires); err != nil {
+			return time.Time{}, fmt.Errorf("cookie at index %d field %q must be an RFC3339 timestamp", index, "expires")
+		}
+	}
+
+	var browserExpires time.Time
+	if hasBrowser && !isJSONNull(browserRaw) {
+		var num float64
+		if err := json.Unmarshal(browserRaw, &num); err != nil {
+			return time.Time{}, fmt.Errorf("cookie at index %d field %q must be a finite number", index, "expirationDate")
+		}
+		if math.IsNaN(num) || math.IsInf(num, 0) || num <= minUnixSeconds || num >= maxUnixSeconds {
+			return time.Time{}, fmt.Errorf("cookie at index %d field %q is out of range", index, "expirationDate")
+		}
+		sec, frac := math.Modf(num)
+		browserExpires = time.Unix(int64(sec), int64(math.Round(frac*1e9))).UTC()
+		if browserExpires.IsZero() || browserExpires.Year() < 1 || browserExpires.Year() > 9999 {
+			return time.Time{}, fmt.Errorf("cookie at index %d field %q is out of range", index, "expirationDate")
+		}
+	}
+
+	if hasNative && hasBrowser {
+		if nativeExpires.IsZero() != browserExpires.IsZero() {
+			return time.Time{}, fmt.Errorf("cookie at index %d has conflicting expires and expirationDate fields", index)
+		}
+		if !nativeExpires.IsZero() {
+			diff := nativeExpires.Sub(browserExpires)
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff >= time.Second {
+				return time.Time{}, fmt.Errorf("cookie at index %d has conflicting expires and expirationDate fields", index)
+			}
+		}
+	}
+
+	var expires time.Time
+	if hasNative && !nativeExpires.IsZero() {
+		expires = nativeExpires
+	} else if hasBrowser {
+		expires = browserExpires
+	}
+
+	if sessionRaw, hasSession := obj["session"]; hasSession {
+		isSession, err := decodeCookieBool(sessionRaw, index, "session")
+		if err != nil {
+			return time.Time{}, err
+		}
+		if isSession && !expires.IsZero() {
+			return time.Time{}, fmt.Errorf("cookie at index %d has conflicting session and expiration fields", index)
+		}
+	}
+
+	return expires, nil
 }
 
 func runStatus(ctx context.Context, cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *redact.Scrubber) int {
