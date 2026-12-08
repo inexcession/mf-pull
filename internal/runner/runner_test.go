@@ -1753,3 +1753,309 @@ func TestRunMidnightRolloverDuringInFlightPersistence(t *testing.T) {
 		}
 	})
 }
+
+func TestRunCancellationBeforeVsDuringRefreshDispatch(t *testing.T) {
+	t.Parallel()
+
+	t.Run("canceled_during_in_flight_write_without_prior_record_removes_state_and_allows_retry", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		runCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var cancelOnce atomic.Bool
+		store := state.NewStoreWithHooks(dir, &state.WriteHooks{
+			BeforeRename: func(_, targetPath string) error {
+				if filepath.Base(targetPath) == "refresh-state.json" && cancelOnce.CompareAndSwap(false, true) {
+					cancel()
+				}
+				return nil
+			},
+		})
+		client := &mockMFClient{}
+
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		res1, err1 := r.Run(runCtx)
+		if !errors.Is(err1, context.Canceled) {
+			t.Fatalf("Run error = %v, want context.Canceled", err1)
+		}
+		if errors.Is(err1, runner.ErrOutcomeUnknown) {
+			t.Fatalf("Run error = %v, must NOT wrap ErrOutcomeUnknown", err1)
+		}
+		if res1.Outcome != runner.OutcomeFailed {
+			t.Fatalf("Outcome = %q, want %q", res1.Outcome, runner.OutcomeFailed)
+		}
+		if client.refreshCalls != 0 {
+			t.Fatalf("client.refreshCalls = %d, want 0", client.refreshCalls)
+		}
+
+		rec, loadErr := store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if rec != nil {
+			t.Fatalf("expected refresh-state.json to be removed, got %+v", rec)
+		}
+		if _, statErr := os.Stat(filepath.Join(dir, "refresh-state.json")); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("refresh-state.json stat error = %v, want os.ErrNotExist", statErr)
+		}
+
+		// Subsequent same-day Run with a live context succeeds with 1 POST.
+		res2, err2 := r.Run(t.Context())
+		if err2 != nil {
+			t.Fatalf("subsequent Run error: %v", err2)
+		}
+		if res2.Outcome != runner.OutcomeAcknowledged {
+			t.Fatalf("subsequent Outcome = %q, want %q", res2.Outcome, runner.OutcomeAcknowledged)
+		}
+		if client.refreshCalls != 1 {
+			t.Fatalf("client.refreshCalls = %d, want 1", client.refreshCalls)
+		}
+	})
+
+	t.Run("canceled_during_in_flight_sync_dir_restores_prior_record", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		priorAckAt := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+		priorRec := state.RefreshRecord{
+			TokyoDate:      "2026-12-07",
+			Status:         state.StatusAcknowledged,
+			AttemptedAt:    priorAckAt.Add(-time.Second),
+			AcknowledgedAt: &priorAckAt,
+			AckSummary:     "yesterday-ok",
+		}
+		if err := state.NewStore(dir).SaveRefreshRecord(priorRec); err != nil {
+			t.Fatalf("seed prior refresh record: %v", err)
+		}
+
+		runCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var cancelOnce atomic.Bool
+		store := state.NewStoreWithHooks(dir, &state.WriteHooks{
+			SyncDir: func(string) error {
+				if cancelOnce.CompareAndSwap(false, true) {
+					cancel()
+				}
+				return nil
+			},
+		})
+		client := &mockMFClient{}
+
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		res1, err1 := r.Run(runCtx)
+		if !errors.Is(err1, context.Canceled) {
+			t.Fatalf("Run error = %v, want context.Canceled", err1)
+		}
+		if errors.Is(err1, runner.ErrOutcomeUnknown) {
+			t.Fatalf("Run error = %v, must NOT wrap ErrOutcomeUnknown", err1)
+		}
+		if res1.Outcome != runner.OutcomeFailed {
+			t.Fatalf("Outcome = %q, want %q", res1.Outcome, runner.OutcomeFailed)
+		}
+		if client.refreshCalls != 0 {
+			t.Fatalf("client.refreshCalls = %d, want 0", client.refreshCalls)
+		}
+
+		loaded, loadErr := store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if loaded == nil || !reflect.DeepEqual(*loaded, priorRec) {
+			t.Fatalf("loaded record = %+v, want restored prior record %+v", loaded, priorRec)
+		}
+
+		res2, err2 := r.Run(t.Context())
+		if err2 != nil {
+			t.Fatalf("subsequent Run error: %v", err2)
+		}
+		if res2.Outcome != runner.OutcomeAcknowledged {
+			t.Fatalf("subsequent Outcome = %q, want %q", res2.Outcome, runner.OutcomeAcknowledged)
+		}
+		if client.refreshCalls != 1 {
+			t.Fatalf("client.refreshCalls = %d, want 1", client.refreshCalls)
+		}
+	})
+
+	t.Run("canceled_during_authenticated_retry_in_flight_write_skips_retry_post_and_restores_prior", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		priorAckAt := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+		priorRec := state.RefreshRecord{
+			TokyoDate:      "2026-12-07",
+			Status:         state.StatusAcknowledged,
+			AttemptedAt:    priorAckAt.Add(-time.Second),
+			AcknowledgedAt: &priorAckAt,
+			AckSummary:     "yesterday-ok",
+		}
+		if err := state.NewStore(dir).SaveRefreshRecord(priorRec); err != nil {
+			t.Fatalf("seed prior refresh record: %v", err)
+		}
+
+		runCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var refreshWriteCount int
+		store := state.NewStoreWithHooks(dir, &state.WriteHooks{
+			BeforeRename: func(_, targetPath string) error {
+				if filepath.Base(targetPath) != "refresh-state.json" {
+					return nil
+				}
+				refreshWriteCount++
+				// Write 1: initial in_flight, Write 2: restore priorRec after ErrSessionExpired,
+				// Write 3: retry in_flight. Cancel during the retry in_flight write.
+				if refreshWriteCount == 3 {
+					cancel()
+				}
+				return nil
+			},
+		})
+		client := &mockMFClient{
+			refreshResults: []mockRefreshResult{
+				{err: mfclient.ErrSessionExpired},
+			},
+		}
+
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		res, runErr := r.Run(runCtx)
+		if !errors.Is(runErr, context.Canceled) {
+			t.Fatalf("Run error = %v, want context.Canceled", runErr)
+		}
+		if errors.Is(runErr, runner.ErrOutcomeUnknown) {
+			t.Fatalf("Run error = %v, must NOT wrap ErrOutcomeUnknown", runErr)
+		}
+		if res.Outcome != runner.OutcomeFailed || !res.Reauthenticated {
+			t.Fatalf("res = %+v, want OutcomeFailed with Reauthenticated=true", res)
+		}
+		if client.refreshCalls != 1 {
+			t.Fatalf("client.refreshCalls = %d, want 1 (0 retry POSTs)", client.refreshCalls)
+		}
+
+		loaded, loadErr := store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if loaded == nil || !reflect.DeepEqual(*loaded, priorRec) {
+			t.Fatalf("loaded record = %+v, want restored prior record %+v", loaded, priorRec)
+		}
+	})
+
+	t.Run("canceled_during_RequestBulkRefresh_persists_outcome_unknown_and_blocks_retries", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		today := clock.TokyoDate(clk.Now())
+		store := state.NewStore(dir)
+
+		runCtx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+
+		var refreshCalls atomic.Int32
+		refreshEntered := make(chan struct{})
+		mfMux := http.NewServeMux()
+		mfMux.HandleFunc("GET /accounts", func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><head><meta name="csrf-token" content="csrf-1"></head><body data-mf-authenticated="true"><div id="accounts_summary">OK</div></body></html>`))
+		})
+		mfMux.HandleFunc("POST /accounts/refresh_all", func(_ http.ResponseWriter, r *http.Request) {
+			if refreshCalls.Add(1) == 1 {
+				close(refreshEntered)
+			}
+			<-r.Context().Done()
+		})
+		mfSrv := httptest.NewTLSServer(mfMux)
+		defer mfSrv.Close()
+
+		client, err := mfclient.New(mfclient.Config{
+			Endpoints:  mfclient.Endpoints{BaseURL: mfSrv.URL},
+			HTTPClient: mfSrv.Client(),
+			Clock:      clk,
+		})
+		if err != nil {
+			t.Fatalf("mfclient.New: %v", err)
+		}
+
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		go func() {
+			<-refreshEntered
+			cancel()
+		}()
+
+		res1, err1 := r.Run(runCtx)
+		if !errors.Is(err1, runner.ErrOutcomeUnknown) {
+			t.Fatalf("Run error = %v, want ErrOutcomeUnknown", err1)
+		}
+		if !errors.Is(err1, context.Canceled) {
+			t.Fatalf("Run error = %v, want context.Canceled", err1)
+		}
+		if res1.Outcome != runner.OutcomeBlockedUnknown {
+			t.Fatalf("Outcome = %q, want %q", res1.Outcome, runner.OutcomeBlockedUnknown)
+		}
+
+		rec, loadErr := store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if rec == nil || rec.TokyoDate != today || rec.Status != state.StatusOutcomeUnknown {
+			t.Fatalf("refresh-state.json = %+v, want outcome_unknown for %s", rec, today)
+		}
+
+		res2, err2 := r.Run(t.Context())
+		if !errors.Is(err2, runner.ErrOutcomeUnknown) {
+			t.Fatalf("second Run error = %v, want ErrOutcomeUnknown", err2)
+		}
+		if res2.Outcome != runner.OutcomeBlockedUnknown {
+			t.Fatalf("second Outcome = %q, want %q", res2.Outcome, runner.OutcomeBlockedUnknown)
+		}
+		if refreshCalls.Load() != 1 {
+			t.Fatalf("refresh POST count = %d, want 1", refreshCalls.Load())
+		}
+	})
+}

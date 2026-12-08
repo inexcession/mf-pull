@@ -379,6 +379,14 @@ func (r *Runner) prepareRefreshAttempt(ctx context.Context, reauthed bool) (prep
 			return preparedAttempt{}, res, true, checkErr
 		}
 
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return preparedAttempt{}, Result{
+				TokyoDate:       attemptDate,
+				Outcome:         OutcomeFailed,
+				Reauthenticated: reauthed,
+			}, true, ctxErr
+		}
+
 		if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
 			TokyoDate:   attemptDate,
 			Status:      state.StatusInFlight,
@@ -390,6 +398,15 @@ func (r *Runner) prepareRefreshAttempt(ctx context.Context, reauthed bool) (prep
 				Outcome:         OutcomeFailed,
 				Reauthenticated: reauthed,
 			}, true, fmt.Errorf("save in-flight refresh record: %w", saveErr)
+		}
+
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			restoreErr := r.restoreRefreshRecord(ctx, curRec)
+			return preparedAttempt{}, Result{
+				TokyoDate:       clock.TokyoDate(r.clock.Now()),
+				Outcome:         OutcomeFailed,
+				Reauthenticated: reauthed,
+			}, true, errors.Join(ctxErr, restoreErr)
 		}
 
 		postWriteDate := clock.TokyoDate(r.clock.Now())
