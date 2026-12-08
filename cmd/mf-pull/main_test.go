@@ -990,3 +990,163 @@ func TestStateLockSerialization(t *testing.T) {
 		}
 	})
 }
+
+func TestCheckLoginUsesEmptyCookieJarEvenWhenValidSessionSaved(t *testing.T) {
+	fixedTime := time.Date(2026, 6, 4, 13, 30, 0, 0, time.UTC) // 2026-06-04 22:30 JST
+	clk := clock.NewFixed(fixedTime)
+	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
+	if err != nil {
+		t.Fatalf("totp.Generate: %v", err)
+	}
+
+	const preSavedSession = "pre-existing-valid-session-cookie"
+	const freshSession = "newly-issued-session-cookie"
+
+	var signInCookieSeen atomic.Bool
+	var passwordAttempts atomic.Int32
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /accounts", func(w http.ResponseWriter, r *http.Request) {
+		c, cookieErr := r.Cookie("mf_session")
+		if cookieErr != nil || (c.Value != preSavedSession && c.Value != freshSession) {
+			http.Redirect(w, r, "/sign_in", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><head><meta name="csrf-token" content="csrf-acct-1"></head><body data-mf-authenticated="true"><div id="accounts_summary">OK</div></body></html>`))
+	})
+	mux.HandleFunc("GET /sign_in", func(w http.ResponseWriter, r *http.Request) {
+		if c, cookieErr := r.Cookie("mf_session"); cookieErr == nil && c.Value == preSavedSession {
+			signInCookieSeen.Store(true)
+			// Redirect directly to /accounts, bypassing password verification if a valid cookie is sent.
+			http.Redirect(w, r, "/accounts", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><body data-mf-page="sign_in">
+			<form action="/sign_in/password" method="post">
+				<input type="hidden" name="authenticity_token" value="csrf-login-1">
+				<input type="email" name="mfid_user[email]">
+				<input type="password" name="mfid_user[password]">
+			</form>
+		</body></html>`))
+	})
+	mux.HandleFunc("POST /sign_in/password", func(w http.ResponseWriter, r *http.Request) {
+		passwordAttempts.Add(1)
+		if parseErr := r.ParseForm(); parseErr != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		if r.FormValue("mfid_user[email]") != testEmail || r.FormValue("mfid_user[password]") != testPassword {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`<html><body data-mf-page="sign_in"><div data-mf-error="true">Invalid credentials</div></body></html>`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><body data-mf-page="totp">
+			<form action="/sign_in/totp" method="post">
+				<input type="hidden" name="authenticity_token" value="csrf-totp-1">
+				<input type="text" name="otp_attempt">
+			</form>
+		</body></html>`))
+	})
+	mux.HandleFunc("POST /sign_in/totp", func(w http.ResponseWriter, r *http.Request) {
+		if parseErr := r.ParseForm(); parseErr != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		if r.FormValue("otp_attempt") != expectedTOTP {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`<html><body data-mf-page="totp"><div data-mf-error="true">Invalid TOTP</div></body></html>`))
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     "mf_session",
+			Value:    freshSession,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   true,
+		})
+		http.Redirect(w, r, "/accounts", http.StatusFound)
+	})
+
+	srv := httptest.NewTLSServer(mux)
+	t.Cleanup(srv.Close)
+
+	stateDir := t.TempDir()
+	store := state.NewStore(stateDir)
+	savedOrig := []state.StoredCookie{
+		{
+			Name:     "mf_session",
+			Value:    preSavedSession,
+			Path:     "/",
+			Domain:   "127.0.0.1",
+			Secure:   true,
+			HttpOnly: true,
+		},
+	}
+	if saveErr := store.Cookies().Save(savedOrig); saveErr != nil {
+		t.Fatalf("Cookies().Save: %v", saveErr)
+	}
+
+	t.Setenv("MF_EMAIL", testEmail)
+	t.Setenv("MF_PASSWORD", "wrong-password-for-check-login")
+	t.Setenv("MF_TOTP_SEED", testTOTPSeed)
+
+	var stdout, stderr bytes.Buffer
+	failCode := runWithOptions(
+		t.Context(),
+		[]string{"check-login", "-state-dir", stateDir, "-base-url", srv.URL},
+		runOptions{
+			stdin:      strings.NewReader(""),
+			stdout:     &stdout,
+			stderr:     &stderr,
+			httpClient: srv.Client(),
+			clock:      clk,
+		},
+	)
+	if failCode != exitRuntime {
+		t.Fatalf("check-login with wrong password exit code = %d, want %d; stderr=%s", failCode, exitRuntime, stderr.String())
+	}
+	if signInCookieSeen.Load() {
+		t.Fatal("GET /sign_in unexpectedly received pre-saved mf_session cookie")
+	}
+	if passwordAttempts.Load() != 1 {
+		t.Fatalf("passwordAttempts = %d, want 1", passwordAttempts.Load())
+	}
+
+	loadedAfterFail, loadErr := store.Cookies().Load()
+	if loadErr != nil {
+		t.Fatalf("Cookies().Load after failure: %v", loadErr)
+	}
+	if !slices.Equal(loadedAfterFail, savedOrig) {
+		t.Fatalf("cookies.json after failed check-login = %+v, want original %+v intact", loadedAfterFail, savedOrig)
+	}
+
+	// Now run check-login with the correct password and verify cookies.json is replaced.
+	t.Setenv("MF_PASSWORD", testPassword)
+	stdout.Reset()
+	stderr.Reset()
+	okCode := runWithOptions(
+		t.Context(),
+		[]string{"check-login", "-state-dir", stateDir, "-base-url", srv.URL},
+		runOptions{
+			stdin:      strings.NewReader(""),
+			stdout:     &stdout,
+			stderr:     &stderr,
+			httpClient: srv.Client(),
+			clock:      clk,
+		},
+	)
+	if okCode != exitSuccess {
+		t.Fatalf("check-login with valid password exit code = %d, want %d; stderr=%s", okCode, exitSuccess, stderr.String())
+	}
+
+	loadedAfterOK, loadErr := store.Cookies().Load()
+	if loadErr != nil {
+		t.Fatalf("Cookies().Load after success: %v", loadErr)
+	}
+	if len(loadedAfterOK) != 1 || loadedAfterOK[0].Value != freshSession {
+		t.Fatalf("cookies.json after valid check-login = %+v, want fresh session %q", loadedAfterOK, freshSession)
+	}
+}

@@ -402,6 +402,12 @@ func (r *Runner) CheckLogin(ctx context.Context) error {
 			return fmt.Errorf("create client: %w", buildErr)
 		}
 		client = builtClient
+	} else if resetter, ok := r.client.(interface {
+		ResetCookies([]state.StoredCookie) error
+	}); ok {
+		if resetErr := resetter.ResetCookies(nil); resetErr != nil {
+			return fmt.Errorf("reset client cookies: %w", resetErr)
+		}
 	}
 
 	if signInErr := r.signInAndSaveCookies(ctx, client); signInErr != nil {

@@ -146,6 +146,21 @@ func (c *Client) ExportCookies() []state.StoredCookie {
 	return c.jar.export()
 }
 
+// ResetCookies replaces the client's cookie jar with a fresh jar initialized
+// from cookies and clears any cached CSRF token.
+func (c *Client) ResetCookies(cookies []state.StoredCookie) error {
+	jar, err := newTrackedJar(c.baseURL, c.idURL, cookies, c.clock, c.scrubber)
+	if err != nil {
+		return err
+	}
+	c.jar = jar
+	c.httpClient.Jar = jar
+	c.csrfMu.Lock()
+	c.csrfToken = ""
+	c.csrfMu.Unlock()
+	return nil
+}
+
 func (c *Client) setCSRFToken(token string) {
 	if token == "" {
 		return

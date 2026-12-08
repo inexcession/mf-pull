@@ -1120,3 +1120,59 @@ func TestRunClientFactoryLoadsCookiesUnderLock(t *testing.T) {
 		t.Fatalf("client calls = %v, want [CheckSession RequestBulkRefresh]", client.calls)
 	}
 }
+
+type resettableMockMFClient struct {
+	*mockMFClient
+	resetCalls int
+	resetArgs  [][]state.StoredCookie
+}
+
+func (m *resettableMockMFClient) ResetCookies(cookies []state.StoredCookie) error {
+	m.resetCalls++
+	cp := make([]state.StoredCookie, len(cookies))
+	copy(cp, cookies)
+	m.resetArgs = append(m.resetArgs, cp)
+	m.cookies = cp
+	return nil
+}
+
+func TestCheckLoginResetsCookiesAndPreservesExistingOnFailure(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	store := state.NewStore(dir)
+
+	origCookies := []state.StoredCookie{
+		{Name: "_mf_session", Value: "existing-valid-cookie", Domain: "moneyforward.com", Path: "/"},
+	}
+	if err := store.Cookies().Save(origCookies); err != nil {
+		t.Fatalf("Cookies().Save: %v", err)
+	}
+
+	baseClient := &mockMFClient{
+		cookies:    append([]state.StoredCookie(nil), origCookies...),
+		signInErrs: []error{mfclient.ErrInvalidCredentials},
+	}
+	client := &resettableMockMFClient{mockMFClient: baseClient}
+
+	r, _ := newTestRunner(t, dir, client, clk, nil, true)
+	err := r.CheckLogin(t.Context())
+	if !errors.Is(err, mfclient.ErrInvalidCredentials) {
+		t.Fatalf("CheckLogin error = %v, want ErrInvalidCredentials", err)
+	}
+	if client.resetCalls != 1 {
+		t.Fatalf("ResetCookies calls = %d, want 1", client.resetCalls)
+	}
+	if len(client.resetArgs[0]) != 0 {
+		t.Fatalf("ResetCookies arg = %+v, want empty slice", client.resetArgs[0])
+	}
+
+	loaded, loadErr := store.Cookies().Load()
+	if loadErr != nil {
+		t.Fatalf("Cookies().Load: %v", loadErr)
+	}
+	if !reflect.DeepEqual(loaded, origCookies) {
+		t.Fatalf("cookies.json changed on failed CheckLogin: got %+v, want %+v", loaded, origCookies)
+	}
+}
