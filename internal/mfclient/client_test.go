@@ -624,6 +624,94 @@ func TestRequestBulkRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("200 queued JSON with login in informational message", func(t *testing.T) {
+		var postCount atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+				postCount.Add(1)
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"queued","accounts_updating":true,"message":"Refresh queued; some bank logins may take a moment"}`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		ack, err := c.RequestBulkRefresh(t.Context())
+		if err != nil {
+			t.Fatalf("RequestBulkRefresh() error = %v, want nil", err)
+		}
+		if ack.Status != "queued" || !ack.AccountsUpdating {
+			t.Fatalf("ack = %+v, want status=queued accounts_updating=true", ack)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+	})
+
+	t.Run("202 Accepted JSON with login in informational message", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`{"status":"queued","accounts_updating":true,"message":"Refresh queued for bank login"}`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		ack, err := c.RequestBulkRefresh(t.Context())
+		if err != nil {
+			t.Fatalf("RequestBulkRefresh() error = %v, want nil", err)
+		}
+		if ack.Status != "queued" || !ack.AccountsUpdating {
+			t.Fatalf("ack = %+v, want status=queued accounts_updating=true", ack)
+		}
+	})
+
+	t.Run("non-acknowledged 200 JSON containing login text", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"error","message":"bank login temporarily unavailable"}`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
+		}
+	})
+
+	t.Run("200 structured HTML sign-in page", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html data-mf-page="sign_in"><form action="/sign_in/password"><input type="password" name="password"></form></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+	})
+
 	t.Run("bare HTTP 200 rejected", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -719,6 +807,89 @@ func TestRequestBulkRefresh(t *testing.T) {
 		_, err = c.RequestBulkRefresh(t.Context())
 		if !errors.Is(err, ErrSessionExpired) {
 			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+		if idCalls.Load() != 0 {
+			t.Fatalf("ID server calls = %d, want 0", idCalls.Load())
+		}
+	})
+
+	t.Run("302 expired session to separate IDBaseURL oauth authorize", func(t *testing.T) {
+		var postCount atomic.Int32
+		var idCalls atomic.Int32
+
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			idCalls.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer idSrv.Close()
+
+		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+				postCount.Add(1)
+			}
+			http.Redirect(w, r, idSrv.URL+"/oauth/authorize", http.StatusFound)
+		}))
+		defer appSrv.Close()
+
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   appSrv.URL,
+				IDBaseURL: idSrv.URL,
+			},
+			HTTPClient: newTestTLSClient(appSrv, idSrv),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+		if idCalls.Load() != 0 {
+			t.Fatalf("ID server calls = %d, want 0", idCalls.Load())
+		}
+	})
+
+	t.Run("307 to unrelated path on configured IDBaseURL", func(t *testing.T) {
+		var postCount atomic.Int32
+		var idCalls atomic.Int32
+
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			idCalls.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer idSrv.Close()
+
+		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+				postCount.Add(1)
+			}
+			http.Redirect(w, r, idSrv.URL+"/maintenance", http.StatusTemporaryRedirect)
+		}))
+		defer appSrv.Close()
+
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   appSrv.URL,
+				IDBaseURL: idSrv.URL,
+			},
+			HTTPClient: newTestTLSClient(appSrv, idSrv),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
 		}
 		if postCount.Load() != 1 {
 			t.Fatalf("POST count = %d, want 1", postCount.Load())

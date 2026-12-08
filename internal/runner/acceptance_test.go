@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"crypto/x509"
 	"encoding/base32"
 	"errors"
 	"fmt"
@@ -142,28 +143,30 @@ const (
 	refreshEchoSecrets500
 	refreshRedirect307
 	refreshRedirect308
+	refreshQueued200WithLoginMessage
 )
 
 type fakeMFServer struct {
 	t   *testing.T
 	srv *httptest.Server
 
-	mu                    sync.Mutex
-	expectedEmail         string
-	expectedPassword      string
-	totpSeed              string
-	nowFn                 func() time.Time
-	validSessions         map[string]bool
-	nextSignInCookie      string
-	rotateCookieOnRefresh string
-	verifyBehavior        verifyBehavior
-	signInBehavior        signInBehavior
-	refreshBehavior       refreshBehavior
-	rejectedTOTPCode      string
-	onPasswordSubmit      func()
-	onVerifySuccess       func(cookieVal string)
-	refreshEntered        chan struct{}
-	refreshRelease        <-chan struct{}
+	mu                      sync.Mutex
+	expectedEmail           string
+	expectedPassword        string
+	totpSeed                string
+	nowFn                   func() time.Time
+	validSessions           map[string]bool
+	nextSignInCookie        string
+	rotateCookieOnRefresh   string
+	verifyBehavior          verifyBehavior
+	signInBehavior          signInBehavior
+	refreshBehavior         refreshBehavior
+	refreshRedirectLocation string
+	rejectedTOTPCode        string
+	onPasswordSubmit        func()
+	onVerifySuccess         func(cookieVal string)
+	refreshEntered          chan struct{}
+	refreshRelease          <-chan struct{}
 
 	seq                int
 	verifyCSRF         string
@@ -480,6 +483,7 @@ func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	wantCSRF := f.verifyCSRF
 	behavior := f.refreshBehavior
+	redirectTarget := f.refreshRedirectLocation
 	rotated := f.rotateCookieOnRefresh
 	enteredCh := f.refreshEntered
 	releaseCh := f.refreshRelease
@@ -568,12 +572,24 @@ func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `{"status":"updating","accounts_updating":true}`)
 		return
 
+	case refreshQueued200WithLoginMessage:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"status":"queued","accounts_updating":true,"message":"Refresh queued; some bank logins may take a moment"}`)
+		return
+
 	case refreshRedirect307:
-		http.Redirect(w, r, "/accounts/refresh_all_v2", http.StatusTemporaryRedirect)
+		if redirectTarget == "" {
+			redirectTarget = "/accounts/refresh_all_v2"
+		}
+		http.Redirect(w, r, redirectTarget, http.StatusTemporaryRedirect)
 		return
 
 	case refreshRedirect308:
-		http.Redirect(w, r, "/accounts/refresh_all_v2", http.StatusPermanentRedirect)
+		if redirectTarget == "" {
+			redirectTarget = "/accounts/refresh_all_v2"
+		}
+		http.Redirect(w, r, redirectTarget, http.StatusPermanentRedirect)
 		return
 
 	case refreshAccepted202:
@@ -586,16 +602,33 @@ func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 }
 
 type acceptanceHarness struct {
-	dir      string
-	store    *state.Store
-	clk      *clock.FixedClock
-	srv      *fakeMFServer
-	creds    *countingSecrets
-	scrubber *redact.Scrubber
-	logBuf   *syncBuffer
-	logger   *slog.Logger
-	alerts   *capturingNotifier
-	notifier *alert.DedupNotifier
+	dir        string
+	store      *state.Store
+	clk        *clock.FixedClock
+	srv        *fakeMFServer
+	idBaseURL  string
+	httpClient *http.Client
+	creds      *countingSecrets
+	scrubber   *redact.Scrubber
+	logBuf     *syncBuffer
+	logger     *slog.Logger
+	alerts     *capturingNotifier
+	notifier   *alert.DedupNotifier
+}
+
+func newDualTLSClient(servers ...*httptest.Server) *http.Client {
+	pool := x509.NewCertPool()
+	for _, srv := range servers {
+		if srv != nil && srv.Certificate() != nil {
+			pool.AddCert(srv.Certificate())
+		}
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	tr.TLSClientConfig.RootCAs = pool
+	return &http.Client{
+		Timeout:   5 * time.Second,
+		Transport: tr,
+	}
 }
 
 func newAcceptanceHarness(t *testing.T, startTime time.Time) *acceptanceHarness {
@@ -643,12 +676,20 @@ func (h *acceptanceHarness) newRunner(t *testing.T, store *state.Store) *Runner 
 	if err != nil {
 		t.Fatalf("Cookies().Load: %v", err)
 	}
+	idBase := h.srv.URL()
+	if h.idBaseURL != "" {
+		idBase = h.idBaseURL
+	}
+	httpClient := h.srv.HTTPClient()
+	if h.httpClient != nil {
+		httpClient = h.httpClient
+	}
 	client, err := mfclient.New(mfclient.Config{
 		Endpoints: mfclient.Endpoints{
 			BaseURL:   h.srv.URL(),
-			IDBaseURL: h.srv.URL(),
+			IDBaseURL: idBase,
 		},
-		HTTPClient:     h.srv.HTTPClient(),
+		HTTPClient:     httpClient,
 		Clock:          h.clk,
 		Scrubber:       h.scrubber,
 		Logger:         h.logger,
@@ -1524,5 +1565,140 @@ func TestAcceptance_RefreshSignInRedirectTriggersSingleReauthRetry(t *testing.T)
 	}
 	if len(pathsAfterR2) != len(pathsAfterR1) {
 		t.Fatalf("refreshPostPaths after 2nd Run = %v, want length %d", pathsAfterR2, len(pathsAfterR1))
+	}
+}
+
+func TestAcceptance_Ambiguous307ToUnrelatedPathOnIDOriginBlocksSameDayRerun(t *testing.T) {
+	t.Parallel()
+
+	var idHits atomic.Int32
+	idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		idHits.Add(1)
+		http.NotFound(w, r)
+	}))
+	t.Cleanup(idSrv.Close)
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := newAcceptanceHarness(t, start)
+	h.idBaseURL = idSrv.URL
+	h.httpClient = newDualTLSClient(h.srv.srv, idSrv)
+
+	const initialCookie = "saved-cookie-id-unrelated-307"
+	h.srv.SetValidSession(initialCookie)
+	h.srv.SetRefreshBehavior(refreshRedirect307)
+	h.srv.mu.Lock()
+	h.srv.refreshRedirectLocation = idSrv.URL + "/maintenance"
+	h.srv.mu.Unlock()
+	seedCookie(t, h, initialCookie)
+
+	r1 := h.newRunner(t, nil)
+	res1, err1 := r1.Run(t.Context())
+	if !errors.Is(err1, ErrOutcomeUnknown) {
+		t.Fatalf("1st Run error = %v, want %v", err1, ErrOutcomeUnknown)
+	}
+	if !errors.Is(err1, mfclient.ErrUnacknowledgedRefresh) {
+		t.Fatalf("1st Run error = %v, want wrapped %v", err1, mfclient.ErrUnacknowledgedRefresh)
+	}
+	if res1.Outcome != OutcomeBlockedUnknown {
+		t.Fatalf("1st Run Outcome = %q, want %q", res1.Outcome, OutcomeBlockedUnknown)
+	}
+
+	h.srv.mu.Lock()
+	postsAfterR1 := h.srv.postCalls
+	signInGets := h.srv.signInGetCalls
+	h.srv.mu.Unlock()
+	if postsAfterR1 != 1 {
+		t.Fatalf("postCalls after 1st Run = %d, want 1", postsAfterR1)
+	}
+	if signInGets != 0 {
+		t.Fatalf("signInGetCalls = %d, want 0", signInGets)
+	}
+	if idHits.Load() != 0 {
+		t.Fatalf("idHits = %d, want 0", idHits.Load())
+	}
+
+	rec, loadErr := h.store.LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord: %v", loadErr)
+	}
+	if rec == nil || rec.Status != state.StatusOutcomeUnknown {
+		t.Fatalf("persisted record = %+v, want StatusOutcomeUnknown", rec)
+	}
+	if rec.LastErrorCategory != "unacknowledged_refresh" {
+		t.Fatalf("LastErrorCategory = %q, want %q", rec.LastErrorCategory, "unacknowledged_refresh")
+	}
+
+	// Same-day rerun stays blocked and sends 0 additional POSTs.
+	h.clk.Advance(time.Hour)
+	r2 := h.newRunner(t, nil)
+	res2, err2 := r2.Run(t.Context())
+	if !errors.Is(err2, ErrOutcomeUnknown) {
+		t.Fatalf("2nd Run error = %v, want %v", err2, ErrOutcomeUnknown)
+	}
+	if res2.Outcome != OutcomeBlockedUnknown {
+		t.Fatalf("2nd Run Outcome = %q, want %q", res2.Outcome, OutcomeBlockedUnknown)
+	}
+
+	h.srv.mu.Lock()
+	postsAfterR2 := h.srv.postCalls
+	h.srv.mu.Unlock()
+	if postsAfterR2 != 1 {
+		t.Fatalf("postCalls after 2nd Run = %d, want 1", postsAfterR2)
+	}
+	if idHits.Load() != 0 {
+		t.Fatalf("idHits after 2nd Run = %d, want 0", idHits.Load())
+	}
+}
+
+func TestAcceptance_QueuedJSONWithLoginMessageAcknowledgedWithoutReauth(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := newAcceptanceHarness(t, start)
+	const initialCookie = "saved-cookie-queued-login-msg"
+	h.srv.SetValidSession(initialCookie)
+	h.srv.SetRefreshBehavior(refreshQueued200WithLoginMessage)
+	seedCookie(t, h, initialCookie)
+
+	r := h.newRunner(t, nil)
+	res, err := r.Run(t.Context())
+	if err != nil {
+		t.Fatalf("Run error = %v, want nil", err)
+	}
+	if res.Outcome != OutcomeAcknowledged {
+		t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeAcknowledged)
+	}
+	if res.Reauthenticated {
+		t.Fatal("Reauthenticated = true, want false")
+	}
+	if res.AckSummary != "queued" {
+		t.Fatalf("AckSummary = %q, want %q", res.AckSummary, "queued")
+	}
+
+	h.srv.mu.Lock()
+	refreshes := h.srv.refreshCalls
+	posts := h.srv.postCalls
+	signInGets := h.srv.signInGetCalls
+	pwPosts := h.srv.passwordPostCalls
+	totpPosts := h.srv.totpPostCalls
+	h.srv.mu.Unlock()
+
+	if refreshes != 1 || posts != 1 {
+		t.Fatalf("refreshes=%d posts=%d, want (1, 1)", refreshes, posts)
+	}
+	if signInGets != 0 || pwPosts != 0 || totpPosts != 0 {
+		t.Fatalf("unexpected reauthentication requests: get=%d pw=%d totp=%d", signInGets, pwPosts, totpPosts)
+	}
+	if h.creds.emailCalls.Load() != 0 || h.creds.passwordCalls.Load() != 0 || h.creds.totpCalls.Load() != 0 {
+		t.Fatalf("unexpected credential reads: email=%d pw=%d totp=%d",
+			h.creds.emailCalls.Load(), h.creds.passwordCalls.Load(), h.creds.totpCalls.Load())
+	}
+
+	rec, loadErr := h.store.LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord: %v", loadErr)
+	}
+	if rec == nil || rec.Status != state.StatusAcknowledged || rec.AckSummary != "queued" {
+		t.Fatalf("persisted record = %+v, want StatusAcknowledged with AckSummary=queued", rec)
 	}
 }

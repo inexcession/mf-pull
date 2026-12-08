@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"path"
 	"slices"
 	"strings"
 	"sync"
@@ -198,8 +199,32 @@ func (c *Client) isSignInRedirect(u *url.URL) bool {
 	return strings.Contains(lowerPath, "/sign_in") || strings.Contains(lowerPath, "/login")
 }
 
+func (c *Client) isAuthPath(rawPath string) bool {
+	cleaned := strings.ToLower(path.Clean("/" + strings.TrimSpace(rawPath)))
+	trimmed := strings.TrimRight(cleaned, "/")
+	if trimmed == "" {
+		return false
+	}
+
+	signInPath := strings.ToLower(strings.TrimRight(path.Clean("/"+strings.TrimSpace(c.endpoints.SignInPath)), "/"))
+	if signInPath != "" && (trimmed == signInPath || strings.HasPrefix(trimmed, signInPath+"/")) {
+		return true
+	}
+
+	if trimmed == "/oauth/authorize" || strings.HasPrefix(trimmed, "/oauth/authorize/") {
+		return true
+	}
+
+	for seg := range strings.SplitSeq(trimmed, "/") {
+		if seg == "sign_in" || seg == "login" {
+			return true
+		}
+	}
+	return false
+}
+
 func (c *Client) isConfirmedSignInRedirect(u *url.URL) bool {
-	return u != nil && c.isAllowedOrigin(u) && c.isSignInRedirect(u)
+	return u != nil && c.isAllowedOrigin(u) && c.isAuthPath(u.Path)
 }
 
 type httpResult struct {

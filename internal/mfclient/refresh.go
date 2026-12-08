@@ -45,30 +45,31 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 		)
 	}
 
-	if isInteractiveChallenge(res.body) {
-		return RefreshAck{}, ErrInteractiveChallenge
-	}
-
-	if isSignInPage(res.body) || isTOTPPage(res.body) {
-		return RefreshAck{}, ErrSessionExpired
-	}
-
 	switch res.statusCode {
 	case http.StatusAccepted:
 		return parseAcceptedRefreshBody(res.body), nil
 
 	case http.StatusOK:
-		ack, ok := parseOKRefreshBody(res.body)
-		if !ok {
-			return RefreshAck{}, ErrUnacknowledgedRefresh
+		if ack, ok := parseOKRefreshBody(res.body); ok {
+			return ack, nil
 		}
-		return ack, nil
-
-	default:
-		return RefreshAck{}, c.scrubber.ScrubError(
-			fmt.Errorf("%w: unexpected status %d", ErrUnacknowledgedRefresh, res.statusCode),
-		)
 	}
+
+	if isInteractiveChallenge(res.body) {
+		return RefreshAck{}, ErrInteractiveChallenge
+	}
+
+	if res.statusCode < http.StatusInternalServerError && isStructuredAuthPage(res.body) {
+		return RefreshAck{}, ErrSessionExpired
+	}
+
+	if res.statusCode == http.StatusOK {
+		return RefreshAck{}, ErrUnacknowledgedRefresh
+	}
+
+	return RefreshAck{}, c.scrubber.ScrubError(
+		fmt.Errorf("%w: unexpected status %d", ErrUnacknowledgedRefresh, res.statusCode),
+	)
 }
 
 func parseAcceptedRefreshBody(body string) RefreshAck {

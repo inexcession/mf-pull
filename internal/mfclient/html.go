@@ -21,6 +21,9 @@ type pageSignals struct {
 	mfPage               string
 	hasPasswordInput     bool
 	hasSignInFormAction  bool
+	hasOTPInput          bool
+	hasMFIDInput         bool
+	hasTOTPFormAction    bool
 	title                string
 	searchable           string
 }
@@ -215,6 +218,13 @@ func extractPageSignals(body string) pageSignals {
 					signals.hasPasswordInput = true
 				}
 				inputName, _ := attrValue(n, "name")
+				lowerName := strings.ToLower(inputName)
+				if isOTPFieldName(lowerName) {
+					signals.hasOTPInput = true
+				}
+				if strings.Contains(lowerName, "mfid_user") {
+					signals.hasMFIDInput = true
+				}
 				isCSRFInput = strings.EqualFold(inputName, "authenticity_token")
 			case "form":
 				action, _ := attrValue(n, "action")
@@ -223,6 +233,11 @@ func extractPageSignals(body string) pageSignals {
 					strings.Contains(lowerAction, "login") ||
 					strings.Contains(lowerAction, "mfid") {
 					signals.hasSignInFormAction = true
+				}
+				if strings.Contains(lowerAction, "totp") ||
+					strings.Contains(lowerAction, "two_factor") ||
+					strings.Contains(lowerAction, "two-factor") {
+					signals.hasTOTPFormAction = true
 				}
 			case "title":
 				if signals.title == "" {
@@ -330,6 +345,17 @@ func isSignInPageSignals(s pageSignals) bool {
 		return containsAny(s.searchable, "sign_in", "login", "mfid", "password")
 	}
 	return false
+}
+
+func isStructuredAuthPage(body string) bool {
+	s := extractPageSignals(body)
+	if s.mfPage == "sign_in" || s.mfPage == "totp" || s.mfPage == "two_factor" {
+		return true
+	}
+	if s.hasPasswordInput || s.hasSignInFormAction || s.hasOTPInput || s.hasTOTPFormAction || s.hasMFIDInput {
+		return true
+	}
+	return containsAny(s.title, "sign in", "sign_in", "login")
 }
 
 func isAuthenticatedPage(body string) bool {
