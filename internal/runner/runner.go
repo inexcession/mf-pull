@@ -22,6 +22,10 @@ import (
 // retries are blocked until an operator verifies the state.
 var ErrOutcomeUnknown = errors.New("refresh outcome unknown for current Tokyo date")
 
+// ErrEndpointMismatch indicates that persisted refresh state is bound to a
+// different Money Forward app or ID endpoint target than the runner configuration.
+var ErrEndpointMismatch = errors.New("refresh state belongs to a different endpoint target")
+
 // MFClient defines the Money Forward client operations required by Runner.
 type MFClient interface {
 	CheckSession(ctx context.Context) error
@@ -107,6 +111,7 @@ type Config struct {
 	Clock           clock.Clock
 	Notifier        *alert.DedupNotifier
 	Logger          *slog.Logger
+	Target          state.EndpointTarget
 	HasSavedSession bool
 	AlertTimeout    time.Duration
 }
@@ -121,6 +126,7 @@ type Runner struct {
 	clock           clock.Clock
 	notifier        *alert.DedupNotifier
 	logger          *slog.Logger
+	target          *state.EndpointTarget
 	hasSavedSession bool
 	alertTimeout    time.Duration
 }
@@ -154,6 +160,14 @@ func New(cfg Config) (*Runner, error) {
 	if alertTimeout <= 0 {
 		alertTimeout = defaultAlertDeliveryTimeout
 	}
+	var target *state.EndpointTarget
+	if !cfg.Target.IsZero() {
+		normalized, err := state.NormalizeEndpointTarget(cfg.Target.BaseURL, cfg.Target.IDBaseURL)
+		if err != nil {
+			return nil, fmt.Errorf("runner config: target: %w", err)
+		}
+		target = &normalized
+	}
 
 	return &Runner{
 		store:           cfg.Store,
@@ -163,6 +177,7 @@ func New(cfg Config) (*Runner, error) {
 		clock:           cfg.Clock,
 		notifier:        cfg.Notifier,
 		logger:          cfg.Logger,
+		target:          target,
 		hasSavedSession: cfg.HasSavedSession,
 		alertTimeout:    alertTimeout,
 	}, nil
@@ -189,6 +204,10 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 	prevRec, err := r.store.LoadRefreshRecord()
 	if err != nil {
 		return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("load refresh record: %w", err)
+	}
+
+	if mismatchErr := r.checkEndpointTarget(prevRec); mismatchErr != nil {
+		return Result{TokyoDate: today, Outcome: OutcomeFailed}, mismatchErr
 	}
 
 	if res, handled, checkErr := r.checkDailyRecord(ctx, today, prevRec); handled {
@@ -245,6 +264,7 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 			AttemptedAt:    attempt.attemptedAt,
 			AcknowledgedAt: &ackAt,
 			AckSummary:     ack.Status,
+			Target:         cloneTarget(r.target),
 		}); saveErr != nil {
 			r.sendAlert(ctx, stateSaveAlert("Refresh was acknowledged by Money Forward, but persisting the acknowledged record failed."))
 			return Result{
@@ -300,6 +320,7 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		Status:            state.StatusOutcomeUnknown,
 		AttemptedAt:       attempt.attemptedAt,
 		LastErrorCategory: category,
+		Target:            cloneTarget(r.target),
 	}); saveErr != nil {
 		r.logger.WarnContext(ctx, "save outcome_unknown refresh record failed", slog.Any("error", saveErr))
 	}
@@ -315,6 +336,32 @@ type preparedAttempt struct {
 	date        string
 	attemptedAt time.Time
 	prevRec     *state.RefreshRecord
+}
+
+func cloneTarget(t *state.EndpointTarget) *state.EndpointTarget {
+	if t == nil {
+		return nil
+	}
+	cp := *t
+	return &cp
+}
+
+func (r *Runner) checkEndpointTarget(rec *state.RefreshRecord) error {
+	if rec == nil || r.target == nil || rec.Target == nil || rec.Target.IsZero() {
+		return nil
+	}
+	recNorm, err := state.NormalizeEndpointTarget(rec.Target.BaseURL, rec.Target.IDBaseURL)
+	if err != nil || !recNorm.Equal(*r.target) {
+		return fmt.Errorf(
+			"%w: state bound to app=%q id=%q, configured app=%q id=%q",
+			ErrEndpointMismatch,
+			rec.Target.BaseURL,
+			rec.Target.IDBaseURL,
+			r.target.BaseURL,
+			r.target.IDBaseURL,
+		)
+	}
+	return nil
 }
 
 func (r *Runner) checkDailyRecord(ctx context.Context, date string, rec *state.RefreshRecord) (Result, bool, error) {
@@ -339,6 +386,7 @@ func (r *Runner) checkDailyRecord(ctx context.Context, date string, rec *state.R
 		updated := *rec
 		updated.Status = state.StatusOutcomeUnknown
 		updated.LastErrorCategory = "process_interrupted"
+		updated.Target = cloneTarget(rec.Target)
 		if saveErr := r.store.SaveRefreshRecord(updated); saveErr != nil {
 			return Result{TokyoDate: date, Outcome: OutcomeFailed}, true, fmt.Errorf("promote in-flight record to outcome_unknown: %w", saveErr)
 		}
@@ -374,6 +422,14 @@ func (r *Runner) prepareRefreshAttempt(ctx context.Context, reauthed bool) (prep
 			}, true, fmt.Errorf("load refresh record: %w", err)
 		}
 
+		if mismatchErr := r.checkEndpointTarget(curRec); mismatchErr != nil {
+			return preparedAttempt{}, Result{
+				TokyoDate:       attemptDate,
+				Outcome:         OutcomeFailed,
+				Reauthenticated: reauthed,
+			}, true, mismatchErr
+		}
+
 		if res, handled, checkErr := r.checkDailyRecord(ctx, attemptDate, curRec); handled {
 			res.Reauthenticated = reauthed
 			return preparedAttempt{}, res, true, checkErr
@@ -391,6 +447,7 @@ func (r *Runner) prepareRefreshAttempt(ctx context.Context, reauthed bool) (prep
 			TokyoDate:   attemptDate,
 			Status:      state.StatusInFlight,
 			AttemptedAt: attemptedAt,
+			Target:      cloneTarget(r.target),
 		}); saveErr != nil {
 			r.sendAlert(ctx, stateSaveAlert("Could not persist in-flight refresh state before submitting refresh."))
 			return preparedAttempt{}, Result{

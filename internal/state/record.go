@@ -4,8 +4,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/url"
 	"os"
+	"path"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -21,14 +25,114 @@ const (
 	StatusOutcomeUnknown RefreshStatus = "outcome_unknown"
 )
 
+// EndpointTarget identifies the canonical Money Forward app and ID endpoints
+// a refresh record is bound to.
+type EndpointTarget struct {
+	BaseURL   string `json:"base_url,omitempty"`
+	IDBaseURL string `json:"id_base_url,omitempty"`
+}
+
+// IsZero reports whether both BaseURL and IDBaseURL are blank.
+func (t EndpointTarget) IsZero() bool {
+	return strings.TrimSpace(t.BaseURL) == "" && strings.TrimSpace(t.IDBaseURL) == ""
+}
+
+// Equal reports whether t and other represent the same endpoint target.
+func (t EndpointTarget) Equal(other EndpointTarget) bool {
+	if t.IsZero() || other.IsZero() {
+		return t.IsZero() && other.IsZero()
+	}
+	normA, errA := NormalizeEndpointTarget(t.BaseURL, t.IDBaseURL)
+	normB, errB := NormalizeEndpointTarget(other.BaseURL, other.IDBaseURL)
+	if errA == nil && errB == nil {
+		return normA == normB
+	}
+	return strings.TrimSpace(t.BaseURL) == strings.TrimSpace(other.BaseURL) &&
+		strings.TrimSpace(t.IDBaseURL) == strings.TrimSpace(other.IDBaseURL)
+}
+
+// NormalizeEndpointTarget applies mfclient endpoint defaults and canonicalizes
+// scheme/hostname casing, default ports, IPv6 host formatting, and mount paths.
+func NormalizeEndpointTarget(baseURL, idBaseURL string) (EndpointTarget, error) {
+	baseURL = strings.TrimSpace(baseURL)
+	idBaseURL = strings.TrimSpace(idBaseURL)
+
+	if baseURL != "" && idBaseURL == "" {
+		idBaseURL = baseURL
+	}
+	if baseURL == "" {
+		baseURL = "https://moneyforward.com"
+	}
+	if idBaseURL == "" {
+		idBaseURL = "https://id.moneyforward.com"
+	}
+
+	normBase, err := canonicalizeEndpointURL("BaseURL", baseURL)
+	if err != nil {
+		return EndpointTarget{}, err
+	}
+	normID, err := canonicalizeEndpointURL("IDBaseURL", idBaseURL)
+	if err != nil {
+		return EndpointTarget{}, err
+	}
+	return EndpointTarget{
+		BaseURL:   normBase,
+		IDBaseURL: normID,
+	}, nil
+}
+
+func canonicalizeEndpointURL(name, raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return "", fmt.Errorf("invalid %s: %w", name, err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", fmt.Errorf("invalid %s %q: must be http or https URL with host", name, raw)
+	}
+	hostname := strings.ToLower(u.Hostname())
+	if hostname == "" {
+		return "", fmt.Errorf("invalid %s %q: must be http or https URL with host", name, raw)
+	}
+
+	port := u.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	host := hostname
+	if port != "" {
+		host = net.JoinHostPort(hostname, port)
+	} else if strings.Contains(hostname, ":") {
+		host = "[" + hostname + "]"
+	}
+
+	p := u.Path
+	if p != "" {
+		p = path.Clean(p)
+		if p == "/" || p == "." {
+			p = ""
+		} else if !strings.HasPrefix(p, "/") {
+			p = "/" + p
+		}
+	}
+
+	canonical := url.URL{
+		Scheme: scheme,
+		Host:   host,
+		Path:   p,
+	}
+	return canonical.String(), nil
+}
+
 // RefreshRecord records the state of the latest refresh attempt.
 type RefreshRecord struct {
-	TokyoDate         string        `json:"tokyo_date"`
-	Status            RefreshStatus `json:"status"`
-	AttemptedAt       time.Time     `json:"attempted_at"`
-	AcknowledgedAt    *time.Time    `json:"acknowledged_at,omitempty"`
-	AckSummary        string        `json:"ack_summary,omitempty"`
-	LastErrorCategory string        `json:"last_error_category,omitempty"`
+	TokyoDate         string          `json:"tokyo_date"`
+	Status            RefreshStatus   `json:"status"`
+	AttemptedAt       time.Time       `json:"attempted_at"`
+	AcknowledgedAt    *time.Time      `json:"acknowledged_at,omitempty"`
+	AckSummary        string          `json:"ack_summary,omitempty"`
+	LastErrorCategory string          `json:"last_error_category,omitempty"`
+	Target            *EndpointTarget `json:"target,omitempty"`
 }
 
 // AlertState tracks deduplication and suppression state for error alerts.

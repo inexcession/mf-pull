@@ -498,6 +498,11 @@ func buildRunner(cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *
 		ep.IDBaseURL = cfg.idBaseURL
 	}
 
+	target, err := state.NormalizeEndpointTarget(ep.BaseURL, ep.IDBaseURL)
+	if err != nil {
+		return nil, fmt.Errorf("normalize endpoint target: %w", err)
+	}
+
 	var innerNotifier alert.Notifier
 	if cfg.webhookURL != "" {
 		innerNotifier = alert.NewWebhookNotifier(cfg.webhookURL, opts.httpClient)
@@ -531,6 +536,7 @@ func buildRunner(cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *
 		Clock:    opts.clock,
 		Notifier: notifier,
 		Logger:   logger,
+		Target:   target,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)

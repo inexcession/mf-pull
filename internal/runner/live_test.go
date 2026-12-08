@@ -82,6 +82,10 @@ func newLiveRunnerWithClient(
 		Clock:    clk,
 		Notifier: notifier,
 		Logger:   logger,
+		Target: state.EndpointTarget{
+			BaseURL:   endpoints.BaseURL,
+			IDBaseURL: endpoints.IDBaseURL,
+		},
 	})
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)

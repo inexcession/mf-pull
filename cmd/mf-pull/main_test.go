@@ -1260,3 +1260,107 @@ func TestCheckLoginUsesEmptyCookieJarEvenWhenValidSessionSaved(t *testing.T) {
 		t.Fatalf("cookies.json after valid check-login = %+v, want fresh session %q", loadedAfterOK, freshSession)
 	}
 }
+
+func TestRefreshRejectsStateReuseAcrossEndpoints(t *testing.T) {
+	fixedTime := time.Date(2026, 6, 5, 13, 30, 0, 0, time.UTC) // 2026-06-05 22:30 JST
+	clk := clock.NewFixed(fixedTime)
+	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
+	if err != nil {
+		t.Fatalf("totp.Generate: %v", err)
+	}
+
+	srvA := newFakeMFServer(t, expectedTOTP, false)
+	srvB := newFakeMFServer(t, expectedTOTP, false)
+	stateDir := t.TempDir()
+
+	t.Setenv("MF_EMAIL", testEmail)
+	t.Setenv("MF_PASSWORD", testPassword)
+	t.Setenv("MF_TOTP_SEED", testTOTPSeed)
+
+	// First run against srvA succeeds and binds stateDir to srvA.
+	var stdoutA, stderrA bytes.Buffer
+	codeA := runWithOptions(
+		t.Context(),
+		[]string{
+			"refresh",
+			"-state-dir", stateDir,
+			"-base-url", srvA.server.URL,
+			"-id-base-url", srvA.server.URL,
+			"-webhook-url", "",
+		},
+		runOptions{
+			stdin:      strings.NewReader(""),
+			stdout:     &stdoutA,
+			stderr:     &stderrA,
+			httpClient: srvA.server.Client(),
+			clock:      clk,
+		},
+	)
+	if codeA != exitSuccess {
+		t.Fatalf("srvA refresh exit code = %d, want %d; stderr=%s", codeA, exitSuccess, stderrA.String())
+	}
+
+	var outA refreshOutput
+	if decErr := json.Unmarshal(stdoutA.Bytes(), &outA); decErr != nil {
+		t.Fatalf("decode srvA refresh output: %v; output=%s", decErr, stdoutA.String())
+	}
+	if outA.Outcome != runner.OutcomeAcknowledged {
+		t.Fatalf("srvA outcome = %q, want %q", outA.Outcome, runner.OutcomeAcknowledged)
+	}
+
+	origRec, loadErr := state.NewStore(stateDir).LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord after srvA: %v", loadErr)
+	}
+	if origRec == nil || origRec.Target == nil {
+		t.Fatalf("expected persisted Target after srvA, got %+v", origRec)
+	}
+
+	// Second run reusing stateDir against srvB must exit 1 with OutcomeFailed and 0 HTTP calls to srvB.
+	var stdoutB, stderrB bytes.Buffer
+	codeB := runWithOptions(
+		t.Context(),
+		[]string{
+			"refresh",
+			"-state-dir", stateDir,
+			"-base-url", srvB.server.URL,
+			"-id-base-url", srvB.server.URL,
+			"-webhook-url", "",
+		},
+		runOptions{
+			stdin:      strings.NewReader(""),
+			stdout:     &stdoutB,
+			stderr:     &stderrB,
+			httpClient: srvB.server.Client(),
+			clock:      clk,
+		},
+	)
+	if codeB != exitRuntime {
+		t.Fatalf("srvB refresh exit code = %d, want %d; stdout=%s stderr=%s", codeB, exitRuntime, stdoutB.String(), stderrB.String())
+	}
+
+	var outB refreshOutput
+	if decErr := json.Unmarshal(stdoutB.Bytes(), &outB); decErr != nil {
+		t.Fatalf("decode srvB refresh output: %v; output=%s", decErr, stdoutB.String())
+	}
+	if outB.Outcome != runner.OutcomeFailed {
+		t.Fatalf("srvB outcome = %q, want %q", outB.Outcome, runner.OutcomeFailed)
+	}
+	if !strings.Contains(stderrB.String(), runner.ErrEndpointMismatch.Error()) {
+		t.Fatalf("expected ErrEndpointMismatch in stderr, got: %s", stderrB.String())
+	}
+	if srvB.signInCalls.Load() != 0 || srvB.refreshCalls.Load() != 0 {
+		t.Fatalf("srvB calls = (signIn=%d refresh=%d), want (0, 0)", srvB.signInCalls.Load(), srvB.refreshCalls.Load())
+	}
+
+	afterRec, loadErr := state.NewStore(stateDir).LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord after srvB: %v", loadErr)
+	}
+	if afterRec == nil || afterRec.Target == nil || *afterRec.Target != *origRec.Target {
+		t.Fatalf("refresh-state.json mutated after mismatch: got %+v, want %+v", afterRec, origRec)
+	}
+	if _, statErr := os.Stat(filepath.Join(stateDir, "alert-state.json")); !os.IsNotExist(statErr) {
+		t.Fatalf("alert-state.json should not be created on endpoint mismatch, stat err = %v", statErr)
+	}
+}

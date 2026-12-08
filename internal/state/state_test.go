@@ -549,3 +549,222 @@ func TestSaveRefreshRecordSyncDirFailure(t *testing.T) {
 		t.Fatalf("LoadRefreshRecord = %+v, want %+v", loaded, rec)
 	}
 }
+
+func TestNormalizeEndpointTargetAndEqual(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name      string
+		baseURL   string
+		idBaseURL string
+		want      EndpointTarget
+		wantErr   bool
+	}{
+		{
+			name:      "both empty uses production defaults",
+			baseURL:   "",
+			idBaseURL: "",
+			want: EndpointTarget{
+				BaseURL:   "https://moneyforward.com",
+				IDBaseURL: "https://id.moneyforward.com",
+			},
+		},
+		{
+			name:      "custom base with empty id defaults id to base",
+			baseURL:   "https://127.0.0.1:8443/app/",
+			idBaseURL: "",
+			want: EndpointTarget{
+				BaseURL:   "https://127.0.0.1:8443/app",
+				IDBaseURL: "https://127.0.0.1:8443/app",
+			},
+		},
+		{
+			name:      "empty base with custom id uses default base",
+			baseURL:   "",
+			idBaseURL: "HTTPS://ID.EXAMPLE.TEST:443/",
+			want: EndpointTarget{
+				BaseURL:   "https://moneyforward.com",
+				IDBaseURL: "https://id.example.test",
+			},
+		},
+		{
+			name:      "case default ports and trailing slash normalized",
+			baseURL:   "  HTTPS://MoneyForward.COM:443/  ",
+			idBaseURL: "HTTP://ID.MoneyForward.COM:80///",
+			want: EndpointTarget{
+				BaseURL:   "https://moneyforward.com",
+				IDBaseURL: "http://id.moneyforward.com",
+			},
+		},
+		{
+			name:      "mount prefix preserved and trailing slashes trimmed",
+			baseURL:   "https://Proxy.Example.Test:443/app-a///",
+			idBaseURL: "https://Proxy.Example.Test:8443/id-a/",
+			want: EndpointTarget{
+				BaseURL:   "https://proxy.example.test/app-a",
+				IDBaseURL: "https://proxy.example.test:8443/id-a",
+			},
+		},
+		{
+			name:      "ipv6 default and custom ports",
+			baseURL:   "https://[::1]:443/mf/",
+			idBaseURL: "http://[::1]:8080/id/",
+			want: EndpointTarget{
+				BaseURL:   "https://[::1]/mf",
+				IDBaseURL: "http://[::1]:8080/id",
+			},
+		},
+		{
+			name:      "invalid scheme rejected",
+			baseURL:   "ftp://example.com",
+			idBaseURL: "https://id.example.com",
+			wantErr:   true,
+		},
+		{
+			name:      "missing host rejected",
+			baseURL:   "https:///app",
+			idBaseURL: "https://id.example.com",
+			wantErr:   true,
+		},
+		{
+			name:      "invalid id base rejected",
+			baseURL:   "https://app.example.com",
+			idBaseURL: "not-a-url",
+			wantErr:   true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			got, err := NormalizeEndpointTarget(tc.baseURL, tc.idBaseURL)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("NormalizeEndpointTarget(%q, %q) = %+v, want error", tc.baseURL, tc.idBaseURL, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("NormalizeEndpointTarget(%q, %q) unexpected error: %v", tc.baseURL, tc.idBaseURL, err)
+			}
+			if got != tc.want {
+				t.Fatalf("NormalizeEndpointTarget(%q, %q) = %+v, want %+v", tc.baseURL, tc.idBaseURL, got, tc.want)
+			}
+		})
+	}
+
+	var zero EndpointTarget
+	if !zero.IsZero() {
+		t.Fatal("zero EndpointTarget.IsZero() = false, want true")
+	}
+	if !(EndpointTarget{BaseURL: "  ", IDBaseURL: "\t"}).IsZero() {
+		t.Fatal("whitespace EndpointTarget.IsZero() = false, want true")
+	}
+	if !zero.Equal(EndpointTarget{}) {
+		t.Fatal("zero targets should be Equal")
+	}
+
+	tA := EndpointTarget{BaseURL: "HTTPS://APP.EXAMPLE.TEST:443/app-a/", IDBaseURL: "https://id.example.test:443/"}
+	tASame := EndpointTarget{BaseURL: "https://app.example.test/app-a", IDBaseURL: "https://id.example.test"}
+	tBDiffPrefix := EndpointTarget{BaseURL: "https://app.example.test/app-b", IDBaseURL: "https://id.example.test"}
+	tCDiffID := EndpointTarget{BaseURL: "https://app.example.test/app-a", IDBaseURL: "https://id-other.example.test"}
+
+	if tA.IsZero() {
+		t.Fatal("populated EndpointTarget.IsZero() = true, want false")
+	}
+	if !tA.Equal(tASame) {
+		t.Fatalf("expected %+v to Equal %+v", tA, tASame)
+	}
+	if tA.Equal(tBDiffPrefix) {
+		t.Fatalf("expected %+v NOT to Equal %+v", tA, tBDiffPrefix)
+	}
+	if tA.Equal(tCDiffID) {
+		t.Fatalf("expected %+v NOT to Equal %+v", tA, tCDiffID)
+	}
+	if tA.Equal(zero) || zero.Equal(tA) {
+		t.Fatalf("expected non-zero target NOT to Equal zero target")
+	}
+}
+
+func TestRefreshRecordTargetJSONRoundtrip(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	store := NewStore(dir)
+	attemptedAt := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	ackAt := attemptedAt.Add(2 * time.Second)
+
+	withTarget := RefreshRecord{
+		TokyoDate:      "2026-12-08",
+		Status:         StatusAcknowledged,
+		AttemptedAt:    attemptedAt,
+		AcknowledgedAt: &ackAt,
+		AckSummary:     "queued",
+		Target: &EndpointTarget{
+			BaseURL:   "https://app.example.test/mount",
+			IDBaseURL: "https://id.example.test",
+		},
+	}
+	if err := store.SaveRefreshRecord(withTarget); err != nil {
+		t.Fatalf("SaveRefreshRecord(withTarget): %v", err)
+	}
+
+	raw, err := os.ReadFile(filepath.Join(dir, "refresh-state.json"))
+	if err != nil {
+		t.Fatalf("ReadFile refresh-state.json: %v", err)
+	}
+	if !strings.Contains(string(raw), `"target"`) || !strings.Contains(string(raw), `"base_url"`) || !strings.Contains(string(raw), `"id_base_url"`) {
+		t.Fatalf("expected target fields in JSON, got:\n%s", raw)
+	}
+
+	loaded, err := store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord(withTarget): %v", err)
+	}
+	if loaded == nil || !reflect.DeepEqual(*loaded, withTarget) {
+		t.Fatalf("loaded = %+v, want %+v", loaded, withTarget)
+	}
+
+	withoutTarget := RefreshRecord{
+		TokyoDate:   "2026-12-08",
+		Status:      StatusInFlight,
+		AttemptedAt: attemptedAt,
+	}
+	if err = store.SaveRefreshRecord(withoutTarget); err != nil {
+		t.Fatalf("SaveRefreshRecord(withoutTarget): %v", err)
+	}
+	raw, err = os.ReadFile(filepath.Join(dir, "refresh-state.json"))
+	if err != nil {
+		t.Fatalf("ReadFile refresh-state.json without target: %v", err)
+	}
+	if strings.Contains(string(raw), `"target"`) {
+		t.Fatalf("expected target to be omitted when nil, got:\n%s", raw)
+	}
+	loaded, err = store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord(withoutTarget): %v", err)
+	}
+	if loaded == nil || loaded.Target != nil || !reflect.DeepEqual(*loaded, withoutTarget) {
+		t.Fatalf("loaded without target = %+v, want %+v", loaded, withoutTarget)
+	}
+
+	// Legacy JSON without target field decodes cleanly with Target == nil.
+	legacyJSON := `{
+  "tokyo_date": "2026-12-08",
+  "status": "acknowledged",
+  "attempted_at": "2026-12-08T12:00:00Z",
+  "ack_summary": "legacy-ok"
+}
+`
+	if err = os.WriteFile(filepath.Join(dir, "refresh-state.json"), []byte(legacyJSON), FileMode); err != nil {
+		t.Fatalf("WriteFile legacy JSON: %v", err)
+	}
+	loadedLegacy, err := store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord(legacy): %v", err)
+	}
+	if loadedLegacy == nil || loadedLegacy.Target != nil || loadedLegacy.Status != StatusAcknowledged || loadedLegacy.AckSummary != "legacy-ok" {
+		t.Fatalf("loadedLegacy = %+v, want legacy acknowledged record with nil Target", loadedLegacy)
+	}
+}

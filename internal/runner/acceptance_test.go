@@ -756,6 +756,10 @@ func (h *acceptanceHarness) newRunner(t *testing.T, store *state.Store) *Runner 
 		Clock:    h.clk,
 		Notifier: h.notifier,
 		Logger:   h.logger,
+		Target: state.EndpointTarget{
+			BaseURL:   baseURL,
+			IDBaseURL: idBase,
+		},
 	})
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)
@@ -2306,4 +2310,68 @@ func TestAcceptance_TokyoMidnightCrossingDuringSignInAndRetry(t *testing.T) {
 			t.Fatalf("refreshes=%d refreshPosts=%d, want (0, 1) — 0 retry POSTs after crossing midnight into acknowledged date", refreshes, refreshPosts)
 		}
 	})
+}
+
+func TestAcceptance_StateReuseAcrossEndpointsRejected(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	hA := newAcceptanceHarness(t, start)
+	hA.basePath = "/app-a"
+	hA.srv.mu.Lock()
+	hA.srv.basePath = "/app-a"
+	hA.srv.mu.Unlock()
+
+	rA := hA.newRunner(t, nil)
+	resA, errA := rA.Run(t.Context())
+	if errA != nil {
+		t.Fatalf("endpoint A Run error: %v", errA)
+	}
+	if resA.Outcome != OutcomeAcknowledged {
+		t.Fatalf("endpoint A Outcome = %q, want %q", resA.Outcome, OutcomeAcknowledged)
+	}
+
+	origRec, err := hA.store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord after endpoint A: %v", err)
+	}
+	if origRec == nil || origRec.Target == nil {
+		t.Fatalf("expected persisted Target after endpoint A, got %+v", origRec)
+	}
+
+	// Second harness sharing the exact same state directory, but pointing at /app-b on another server.
+	hB := newAcceptanceHarness(t, start)
+	hB.dir = hA.dir
+	hB.store = hA.store
+	hB.basePath = "/app-b"
+	hB.srv.mu.Lock()
+	hB.srv.basePath = "/app-b"
+	hB.srv.mu.Unlock()
+
+	rB := hB.newRunner(t, hA.store)
+	resB, errB := rB.Run(t.Context())
+	if !errors.Is(errB, ErrEndpointMismatch) {
+		t.Fatalf("endpoint B Run error = %v, want ErrEndpointMismatch", errB)
+	}
+	if resB.Outcome != OutcomeFailed {
+		t.Fatalf("endpoint B Outcome = %q, want %q", resB.Outcome, OutcomeFailed)
+	}
+
+	hB.srv.mu.Lock()
+	bRequests := hB.srv.totalRequests
+	hB.srv.mu.Unlock()
+	if bRequests != 0 {
+		t.Fatalf("endpoint B totalRequests = %d, want 0", bRequests)
+	}
+
+	afterRec, err := hA.store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord after endpoint B mismatch: %v", err)
+	}
+	if afterRec == nil || afterRec.Target == nil || *afterRec.Target != *origRec.Target || afterRec.Status != origRec.Status {
+		t.Fatalf("refresh-state.json changed after mismatch: got %+v, want %+v", afterRec, origRec)
+	}
+	if _, statErr := os.Stat(filepath.Join(hA.dir, "alert-state.json")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("alert-state.json should not be created on endpoint mismatch, stat err = %v", statErr)
+	}
 }

@@ -2059,3 +2059,482 @@ func TestRunCancellationBeforeVsDuringRefreshDispatch(t *testing.T) {
 		}
 	})
 }
+
+func TestEndpointTargetBindingAndLegacyCompatibility(t *testing.T) {
+	t.Parallel()
+
+	t.Run("runner.New rejects invalid Target", func(t *testing.T) {
+		t.Parallel()
+
+		store := state.NewStore(t.TempDir())
+		_, err := runner.New(runner.Config{
+			Store:  store,
+			Client: &mockMFClient{},
+			Creds:  mockCredsStore{},
+			Target: state.EndpointTarget{BaseURL: "ftp://invalid.example.test"},
+		})
+		if err == nil {
+			t.Fatal("runner.New with invalid Target = nil, want error")
+		}
+	})
+
+	mismatchCases := []struct {
+		name    string
+		targetA state.EndpointTarget
+		targetB state.EndpointTarget
+	}{
+		{
+			name: "different BaseURL",
+			targetA: state.EndpointTarget{
+				BaseURL:   "https://app-a.example.test",
+				IDBaseURL: "https://id.example.test",
+			},
+			targetB: state.EndpointTarget{
+				BaseURL:   "https://app-b.example.test",
+				IDBaseURL: "https://id.example.test",
+			},
+		},
+		{
+			name: "different mount prefixes",
+			targetA: state.EndpointTarget{
+				BaseURL:   "https://shared.example.test/app-a",
+				IDBaseURL: "https://shared.example.test/app-a",
+			},
+			targetB: state.EndpointTarget{
+				BaseURL:   "https://shared.example.test/app-b",
+				IDBaseURL: "https://shared.example.test/app-b",
+			},
+		},
+		{
+			name: "different IDBaseURL",
+			targetA: state.EndpointTarget{
+				BaseURL:   "https://app.example.test",
+				IDBaseURL: "https://id-a.example.test",
+			},
+			targetB: state.EndpointTarget{
+				BaseURL:   "https://app.example.test",
+				IDBaseURL: "https://id-b.example.test",
+			},
+		},
+	}
+
+	for _, tc := range mismatchCases {
+		t.Run("mismatch_"+tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			store := state.NewStore(dir)
+			clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+			today := clock.TokyoDate(clk.Now())
+
+			spyA := &spyNotifier{}
+			clientA := &mockMFClient{}
+			rA, err := runner.New(runner.Config{
+				Store:           store,
+				Client:          clientA,
+				Creds:           mockCredsStore{},
+				Clock:           clk,
+				Notifier:        alert.NewDedupNotifier(spyA, &runner.AlertStateAdapter{Store: store}, nil, clk.Now),
+				Target:          tc.targetA,
+				HasSavedSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New(A): %v", err)
+			}
+
+			resA, errA := rA.Run(t.Context())
+			if errA != nil {
+				t.Fatalf("rA.Run: %v", errA)
+			}
+			if resA.Outcome != runner.OutcomeAcknowledged {
+				t.Fatalf("rA.Run Outcome = %q, want %q", resA.Outcome, runner.OutcomeAcknowledged)
+			}
+
+			origRec, err := store.LoadRefreshRecord()
+			if err != nil {
+				t.Fatalf("LoadRefreshRecord after A: %v", err)
+			}
+			normA, err := state.NormalizeEndpointTarget(tc.targetA.BaseURL, tc.targetA.IDBaseURL)
+			if err != nil {
+				t.Fatalf("NormalizeEndpointTarget(A): %v", err)
+			}
+			if origRec == nil || origRec.Target == nil || *origRec.Target != normA {
+				t.Fatalf("origRec.Target = %+v, want %+v", origRec, normA)
+			}
+
+			// Reuse same state dir with target B on the same Tokyo date: must fail with
+			// ErrEndpointMismatch BEFORE same-day skip, with 0 client calls and no state mutations.
+			spyB := &spyNotifier{}
+			clientB := &mockMFClient{}
+			rB, err := runner.New(runner.Config{
+				Store:           store,
+				Client:          clientB,
+				Creds:           mockCredsStore{},
+				Clock:           clk,
+				Notifier:        alert.NewDedupNotifier(spyB, &runner.AlertStateAdapter{Store: store}, nil, clk.Now),
+				Target:          tc.targetB,
+				HasSavedSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New(B): %v", err)
+			}
+
+			resB, errB := rB.Run(t.Context())
+			if !errors.Is(errB, runner.ErrEndpointMismatch) {
+				t.Fatalf("rB.Run(same day) error = %v, want ErrEndpointMismatch", errB)
+			}
+			if resB.Outcome != runner.OutcomeFailed || resB.TokyoDate != today {
+				t.Fatalf("rB.Run(same day) res = %+v, want OutcomeFailed for %s", resB, today)
+			}
+			if len(clientB.calls) != 0 {
+				t.Fatalf("clientB.calls = %v, want 0 calls", clientB.calls)
+			}
+			if len(spyB.alerts) != 0 {
+				t.Fatalf("spyB.alerts = %+v, want 0 alerts", spyB.alerts)
+			}
+
+			afterSameDay, err := store.LoadRefreshRecord()
+			if err != nil {
+				t.Fatalf("LoadRefreshRecord after B same-day: %v", err)
+			}
+			if !reflect.DeepEqual(afterSameDay, origRec) {
+				t.Fatalf("refresh-state.json mutated on mismatch: got %+v, want %+v", afterSameDay, origRec)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "alert-state.json")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("alert-state.json should remain absent on mismatch, stat err = %v", statErr)
+			}
+
+			// Even on the next Tokyo date, reusing target A's state dir with target B must fail.
+			clk.Advance(24 * time.Hour)
+			nextDay := clock.TokyoDate(clk.Now())
+			resBNext, errBNext := rB.Run(t.Context())
+			if !errors.Is(errBNext, runner.ErrEndpointMismatch) {
+				t.Fatalf("rB.Run(next day) error = %v, want ErrEndpointMismatch", errBNext)
+			}
+			if resBNext.Outcome != runner.OutcomeFailed || resBNext.TokyoDate != nextDay {
+				t.Fatalf("rB.Run(next day) res = %+v, want OutcomeFailed for %s", resBNext, nextDay)
+			}
+			if len(clientB.calls) != 0 {
+				t.Fatalf("clientB.calls after next-day mismatch = %v, want 0 calls", clientB.calls)
+			}
+		})
+	}
+
+	t.Run("canonical equivalent target skips same-day duplicate", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		store := state.NewStore(dir)
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+
+		client1 := &mockMFClient{}
+		r1, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client1,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			Target:          state.EndpointTarget{BaseURL: "https://app.example.test/prefix", IDBaseURL: "https://id.example.test"},
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New(1): %v", err)
+		}
+		if res1, err1 := r1.Run(t.Context()); err1 != nil || res1.Outcome != runner.OutcomeAcknowledged {
+			t.Fatalf("r1.Run = (%+v, %v), want OutcomeAcknowledged", res1, err1)
+		}
+
+		client2 := &mockMFClient{}
+		r2, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client2,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			Target:          state.EndpointTarget{BaseURL: "HTTPS://APP.EXAMPLE.TEST:443/prefix/", IDBaseURL: "HTTPS://ID.EXAMPLE.TEST:443/"},
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New(2): %v", err)
+		}
+		res2, err2 := r2.Run(t.Context())
+		if err2 != nil {
+			t.Fatalf("r2.Run unexpected error: %v", err2)
+		}
+		if res2.Outcome != runner.OutcomeSkippedAlreadyAcknowledged {
+			t.Fatalf("r2.Run Outcome = %q, want %q", res2.Outcome, runner.OutcomeSkippedAlreadyAcknowledged)
+		}
+		if len(client2.calls) != 0 {
+			t.Fatalf("client2.calls = %v, want 0", client2.calls)
+		}
+	})
+
+	t.Run("target persisted on in_flight and outcome_unknown", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		store := state.NewStore(dir)
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		target := state.EndpointTarget{
+			BaseURL:   "https://app.example.test/mount",
+			IDBaseURL: "https://id.example.test",
+		}
+
+		var observedInFlight *state.RefreshRecord
+		client := &mockMFClient{
+			refreshResults: []mockRefreshResult{
+				{err: mfclient.ErrTransportInterrupted},
+			},
+			onRefresh: func() {
+				rec, loadErr := store.LoadRefreshRecord()
+				if loadErr == nil {
+					observedInFlight = rec
+				}
+			},
+		}
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			Target:          target,
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		res, runErr := r.Run(t.Context())
+		if !errors.Is(runErr, runner.ErrOutcomeUnknown) || res.Outcome != runner.OutcomeBlockedUnknown {
+			t.Fatalf("Run = (%+v, %v), want OutcomeBlockedUnknown + ErrOutcomeUnknown", res, runErr)
+		}
+		if observedInFlight == nil || observedInFlight.Status != state.StatusInFlight || observedInFlight.Target == nil || *observedInFlight.Target != target {
+			t.Fatalf("observed in_flight record = %+v, want Target=%+v", observedInFlight, target)
+		}
+
+		finalRec, err := store.LoadRefreshRecord()
+		if err != nil {
+			t.Fatalf("LoadRefreshRecord: %v", err)
+		}
+		if finalRec == nil || finalRec.Status != state.StatusOutcomeUnknown || finalRec.Target == nil || *finalRec.Target != target {
+			t.Fatalf("final outcome_unknown record = %+v, want Target=%+v", finalRec, target)
+		}
+	})
+
+	t.Run("prepareRefreshAttempt detects endpoint mismatch before writing in_flight", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		store := state.NewStore(dir)
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		today := clock.TokyoDate(clk.Now())
+
+		otherTarget := state.EndpointTarget{
+			BaseURL:   "https://other.example.test",
+			IDBaseURL: "https://other.example.test",
+		}
+		otherRec := state.RefreshRecord{
+			TokyoDate:   today,
+			Status:      state.StatusAcknowledged,
+			AttemptedAt: clk.Now(),
+			Target:      &otherTarget,
+		}
+
+		client := &mockMFClient{
+			onSignIn: func() {
+				// Simulate a mismatched record appearing before prepareRefreshAttempt loads refresh-state.json.
+				if saveErr := store.SaveRefreshRecord(otherRec); saveErr != nil {
+					t.Errorf("SaveRefreshRecord during SignIn: %v", saveErr)
+				}
+			},
+		}
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			Target:          state.EndpointTarget{BaseURL: "https://configured.example.test", IDBaseURL: "https://configured.example.test"},
+			HasSavedSession: false,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		res, runErr := r.Run(t.Context())
+		if !errors.Is(runErr, runner.ErrEndpointMismatch) {
+			t.Fatalf("Run error = %v, want ErrEndpointMismatch", runErr)
+		}
+		if res.Outcome != runner.OutcomeFailed || !res.Reauthenticated {
+			t.Fatalf("Run res = %+v, want OutcomeFailed with Reauthenticated=true", res)
+		}
+		if client.refreshCalls != 0 {
+			t.Fatalf("client.refreshCalls = %d, want 0", client.refreshCalls)
+		}
+
+		loaded, err := store.LoadRefreshRecord()
+		if err != nil {
+			t.Fatalf("LoadRefreshRecord: %v", err)
+		}
+		if loaded == nil || !reflect.DeepEqual(*loaded, otherRec) {
+			t.Fatalf("loaded record = %+v, want untouched %+v", loaded, otherRec)
+		}
+	})
+
+	t.Run("legacy records without target remain conservatively enforced and upgrade next day", func(t *testing.T) {
+		t.Parallel()
+
+		target := state.EndpointTarget{
+			BaseURL:   "https://app.example.test",
+			IDBaseURL: "https://id.example.test",
+		}
+
+		t.Run("acknowledged skips same day and upgrades next day", func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			store := state.NewStore(dir)
+			clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+			today := clock.TokyoDate(clk.Now())
+			ackAt := clk.Now()
+
+			if err := store.SaveRefreshRecord(state.RefreshRecord{
+				TokyoDate:      today,
+				Status:         state.StatusAcknowledged,
+				AttemptedAt:    ackAt.Add(-time.Second),
+				AcknowledgedAt: &ackAt,
+				AckSummary:     "legacy-ack",
+			}); err != nil {
+				t.Fatalf("seed legacy acknowledged record: %v", err)
+			}
+
+			client := &mockMFClient{}
+			r, err := runner.New(runner.Config{
+				Store:           store,
+				Client:          client,
+				Creds:           mockCredsStore{},
+				Clock:           clk,
+				Target:          target,
+				HasSavedSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New: %v", err)
+			}
+
+			res1, err1 := r.Run(t.Context())
+			if err1 != nil {
+				t.Fatalf("same-day Run error: %v", err1)
+			}
+			if res1.Outcome != runner.OutcomeSkippedAlreadyAcknowledged || res1.AckSummary != "legacy-ack" {
+				t.Fatalf("same-day res = %+v, want OutcomeSkippedAlreadyAcknowledged", res1)
+			}
+			if len(client.calls) != 0 {
+				t.Fatalf("same-day client.calls = %v, want 0", client.calls)
+			}
+
+			// Next day runs refresh and upgrades record with Target.
+			clk.Advance(24 * time.Hour)
+			nextDay := clock.TokyoDate(clk.Now())
+			res2, err2 := r.Run(t.Context())
+			if err2 != nil {
+				t.Fatalf("next-day Run error: %v", err2)
+			}
+			if res2.Outcome != runner.OutcomeAcknowledged || res2.TokyoDate != nextDay {
+				t.Fatalf("next-day res = %+v, want OutcomeAcknowledged for %s", res2, nextDay)
+			}
+			if client.refreshCalls != 1 {
+				t.Fatalf("client.refreshCalls = %d, want 1", client.refreshCalls)
+			}
+
+			upgraded, err := store.LoadRefreshRecord()
+			if err != nil {
+				t.Fatalf("LoadRefreshRecord after upgrade: %v", err)
+			}
+			if upgraded == nil || upgraded.Target == nil || *upgraded.Target != target {
+				t.Fatalf("upgraded record = %+v, want Target=%+v", upgraded, target)
+			}
+		})
+
+		t.Run("outcome_unknown remains blocked same day", func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			store := state.NewStore(dir)
+			clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+			today := clock.TokyoDate(clk.Now())
+
+			if err := store.SaveRefreshRecord(state.RefreshRecord{
+				TokyoDate:         today,
+				Status:            state.StatusOutcomeUnknown,
+				AttemptedAt:       clk.Now(),
+				LastErrorCategory: "transport_interrupted",
+			}); err != nil {
+				t.Fatalf("seed legacy outcome_unknown record: %v", err)
+			}
+
+			client := &mockMFClient{}
+			r, err := runner.New(runner.Config{
+				Store:           store,
+				Client:          client,
+				Creds:           mockCredsStore{},
+				Clock:           clk,
+				Target:          target,
+				HasSavedSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New: %v", err)
+			}
+
+			res, runErr := r.Run(t.Context())
+			if !errors.Is(runErr, runner.ErrOutcomeUnknown) || res.Outcome != runner.OutcomeBlockedUnknown {
+				t.Fatalf("Run = (%+v, %v), want OutcomeBlockedUnknown + ErrOutcomeUnknown", res, runErr)
+			}
+			if len(client.calls) != 0 {
+				t.Fatalf("client.calls = %v, want 0", client.calls)
+			}
+		})
+
+		t.Run("in_flight promotes to outcome_unknown preserving nil target", func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			store := state.NewStore(dir)
+			clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+			today := clock.TokyoDate(clk.Now())
+
+			if err := store.SaveRefreshRecord(state.RefreshRecord{
+				TokyoDate:   today,
+				Status:      state.StatusInFlight,
+				AttemptedAt: clk.Now(),
+			}); err != nil {
+				t.Fatalf("seed legacy in_flight record: %v", err)
+			}
+
+			client := &mockMFClient{}
+			r, err := runner.New(runner.Config{
+				Store:           store,
+				Client:          client,
+				Creds:           mockCredsStore{},
+				Clock:           clk,
+				Target:          target,
+				HasSavedSession: true,
+			})
+			if err != nil {
+				t.Fatalf("runner.New: %v", err)
+			}
+
+			res, runErr := r.Run(t.Context())
+			if !errors.Is(runErr, runner.ErrOutcomeUnknown) || res.Outcome != runner.OutcomeBlockedUnknown {
+				t.Fatalf("Run = (%+v, %v), want OutcomeBlockedUnknown + ErrOutcomeUnknown", res, runErr)
+			}
+			if len(client.calls) != 0 {
+				t.Fatalf("client.calls = %v, want 0", client.calls)
+			}
+
+			promoted, err := store.LoadRefreshRecord()
+			if err != nil {
+				t.Fatalf("LoadRefreshRecord: %v", err)
+			}
+			if promoted == nil || promoted.Status != state.StatusOutcomeUnknown || promoted.Target != nil {
+				t.Fatalf("promoted legacy record = %+v, want StatusOutcomeUnknown with nil Target", promoted)
+			}
+		})
+	})
+}
