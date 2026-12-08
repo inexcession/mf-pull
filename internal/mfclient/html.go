@@ -1,6 +1,8 @@
 package mfclient
 
 import (
+	"net/url"
+	"path"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -21,9 +23,6 @@ type pageSignals struct {
 	mfPage               string
 	hasPasswordInput     bool
 	hasSignInFormAction  bool
-	hasOTPInput          bool
-	hasMFIDInput         bool
-	hasTOTPFormAction    bool
 	title                string
 	searchable           string
 }
@@ -218,13 +217,6 @@ func extractPageSignals(body string) pageSignals {
 					signals.hasPasswordInput = true
 				}
 				inputName, _ := attrValue(n, "name")
-				lowerName := strings.ToLower(inputName)
-				if isOTPFieldName(lowerName) {
-					signals.hasOTPInput = true
-				}
-				if strings.Contains(lowerName, "mfid_user") {
-					signals.hasMFIDInput = true
-				}
 				isCSRFInput = strings.EqualFold(inputName, "authenticity_token")
 			case "form":
 				action, _ := attrValue(n, "action")
@@ -233,11 +225,6 @@ func extractPageSignals(body string) pageSignals {
 					strings.Contains(lowerAction, "login") ||
 					strings.Contains(lowerAction, "mfid") {
 					signals.hasSignInFormAction = true
-				}
-				if strings.Contains(lowerAction, "totp") ||
-					strings.Contains(lowerAction, "two_factor") ||
-					strings.Contains(lowerAction, "two-factor") {
-					signals.hasTOTPFormAction = true
 				}
 			case "title":
 				if signals.title == "" {
@@ -347,15 +334,85 @@ func isSignInPageSignals(s pageSignals) bool {
 	return false
 }
 
-func isStructuredAuthPage(body string) bool {
-	s := extractPageSignals(body)
-	if s.mfPage == "sign_in" || s.mfPage == "totp" || s.mfPage == "two_factor" {
-		return true
+func isStructuredAuthPage(body string, ep Endpoints, isAllowedOrigin func(*url.URL) bool) bool {
+	doc := parseHTML(body)
+	if doc == nil {
+		return false
 	}
-	if s.hasPasswordInput || s.hasSignInFormAction || s.hasOTPInput || s.hasTOTPFormAction || s.hasMFIDInput {
-		return true
+	for n := range doc.Descendants() {
+		if n.Type != html.ElementNode {
+			continue
+		}
+		if val, ok := attrValue(n, "data-mf-page"); ok {
+			switch strings.ToLower(val) {
+			case "sign_in", "totp", "two_factor":
+				return true
+			}
+		}
+		if n.Data == "form" && isStructuredAuthForm(n, ep, isAllowedOrigin) {
+			return true
+		}
 	}
-	return containsAny(s.title, "sign in", "sign_in", "login")
+	return false
+}
+
+func isStructuredAuthForm(form *html.Node, ep Endpoints, isAllowedOrigin func(*url.URL) bool) bool {
+	action, _ := attrValue(form, "action")
+	if !isRecognizedAuthFormAction(action, ep, isAllowedOrigin) {
+		return false
+	}
+	for n := range form.Descendants() {
+		if n.Type != html.ElementNode || n.Data != "input" {
+			continue
+		}
+		inputType, _ := attrValue(n, "type")
+		if strings.EqualFold(inputType, "password") {
+			return true
+		}
+		inputName, _ := attrValue(n, "name")
+		lowerName := strings.ToLower(inputName)
+		if strings.Contains(lowerName, "mfid_user") || isOTPFieldName(lowerName) {
+			return true
+		}
+	}
+	return false
+}
+
+func isRecognizedAuthFormAction(action string, ep Endpoints, isAllowedOrigin func(*url.URL) bool) bool {
+	trimmed := strings.TrimSpace(action)
+	if trimmed == "" {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	if u.Scheme != "" || u.Host != "" {
+		if isAllowedOrigin == nil || !isAllowedOrigin(u) {
+			return false
+		}
+	}
+	cleanedPath := strings.ToLower(strings.TrimRight(path.Clean("/"+strings.TrimSpace(u.Path)), "/"))
+	if cleanedPath == "" {
+		return false
+	}
+	candidates := []string{
+		ep.SignInPath,
+		ep.PasswordSubmitPath,
+		ep.TOTPSubmitPath,
+		"/sign_in",
+		"/oauth/authorize",
+		"/totp",
+		"/two_factor",
+		"/two-factor",
+	}
+	for _, candidate := range candidates {
+		route := strings.ToLower(strings.TrimRight(path.Clean("/"+strings.TrimSpace(candidate)), "/"))
+		if route != "" && (cleanedPath == route || strings.HasPrefix(cleanedPath, route+"/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func isAuthenticatedPage(body string) bool {

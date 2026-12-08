@@ -712,6 +712,120 @@ func TestRequestBulkRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("200 HTML notice titled Bank login temporarily unavailable", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><head><title>Bank login temporarily unavailable</title></head><body><h1>Bank login temporarily unavailable</h1><p>Please try again later.</p></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
+		}
+	})
+
+	t.Run("200 HTML generic code input on non-auth form", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body><form action="/accounts/verify"><input name="code"></form></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
+		}
+	})
+
+	t.Run("200 HTML genuine sign-in form without data-mf-page", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body><form action="/sign_in/password" method="post"><input type="password" name="password"></form></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+	})
+
+	t.Run("200 HTML genuine TOTP form without data-mf-page", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body><form action="/sign_in/totp" method="post"><input type="text" name="otp_attempt"></form></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+	})
+
+	t.Run("202 Accepted containing interactive challenge", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`<html><body data-mf-challenge="true">Please verify you are human (captcha)</body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrInteractiveChallenge) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrInteractiveChallenge)
+		}
+	})
+
+	t.Run("202 Accepted containing structured sign-in page", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte(`<html><body data-mf-page="sign_in"><form action="/sign_in/password"><input type="password" name="password"></form></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+	})
+
 	t.Run("bare HTTP 200 rejected", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -813,6 +927,43 @@ func TestRequestBulkRefresh(t *testing.T) {
 		}
 		if idCalls.Load() != 0 {
 			t.Fatalf("ID server calls = %d, want 0", idCalls.Load())
+		}
+	})
+
+	t.Run("307 to /support/login/history", func(t *testing.T) {
+		var postCount atomic.Int32
+		var targetCalls atomic.Int32
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/accounts/refresh_all":
+				if r.Method == http.MethodPost {
+					postCount.Add(1)
+				}
+				http.Redirect(w, r, "/support/login/history", http.StatusTemporaryRedirect)
+			default:
+				targetCalls.Add(1)
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+		if targetCalls.Load() != 0 {
+			t.Fatalf("redirect target calls = %d, want 0", targetCalls.Load())
 		}
 	})
 

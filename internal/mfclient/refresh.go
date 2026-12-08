@@ -45,11 +45,7 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 		)
 	}
 
-	switch res.statusCode {
-	case http.StatusAccepted:
-		return parseAcceptedRefreshBody(res.body), nil
-
-	case http.StatusOK:
+	if res.statusCode == http.StatusAccepted || res.statusCode == http.StatusOK {
 		if ack, ok := parseOKRefreshBody(res.body); ok {
 			return ack, nil
 		}
@@ -59,8 +55,13 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 		return RefreshAck{}, ErrInteractiveChallenge
 	}
 
-	if res.statusCode < http.StatusInternalServerError && isStructuredAuthPage(res.body) {
+	if res.statusCode < http.StatusInternalServerError &&
+		isStructuredAuthPage(res.body, c.endpoints, c.isAllowedOrigin) {
 		return RefreshAck{}, ErrSessionExpired
+	}
+
+	if res.statusCode == http.StatusAccepted {
+		return parseAcceptedRefreshBody(res.body), nil
 	}
 
 	if res.statusCode == http.StatusOK {

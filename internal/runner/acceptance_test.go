@@ -144,6 +144,8 @@ const (
 	refreshRedirect307
 	refreshRedirect308
 	refreshQueued200WithLoginMessage
+	refreshHTMLNoticeBankLogin200
+	refreshChallenge202
 )
 
 type fakeMFServer struct {
@@ -576,6 +578,18 @@ func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `{"status":"queued","accounts_updating":true,"message":"Refresh queued; some bank logins may take a moment"}`)
+		return
+
+	case refreshHTMLNoticeBankLogin200:
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<html><head><title>Bank login temporarily unavailable</title></head><body><h1>Bank login temporarily unavailable</h1></body></html>`)
+		return
+
+	case refreshChallenge202:
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `<html><body data-mf-challenge="true">Please verify you are human (captcha)</body></html>`)
 		return
 
 	case refreshRedirect307:
@@ -1700,5 +1714,139 @@ func TestAcceptance_QueuedJSONWithLoginMessageAcknowledgedWithoutReauth(t *testi
 	}
 	if rec == nil || rec.Status != state.StatusAcknowledged || rec.AckSummary != "queued" {
 		t.Fatalf("persisted record = %+v, want StatusAcknowledged with AckSummary=queued", rec)
+	}
+}
+
+func TestAcceptance_AmbiguousSupportLoginRedirectAndHTMLNoticeBlockSameDayRerun(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name             string
+		behavior         refreshBehavior
+		redirectLocation string
+	}{
+		{
+			name:             "307ToSupportLoginHistory",
+			behavior:         refreshRedirect307,
+			redirectLocation: "/support/login/history",
+		},
+		{
+			name:     "200HTMLNoticeBankLoginUnavailable",
+			behavior: refreshHTMLNoticeBankLogin200,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+			h := newAcceptanceHarness(t, start)
+			const initialCookie = "saved-cookie-ambiguous-classification"
+			h.srv.SetValidSession(initialCookie)
+			h.srv.SetRefreshBehavior(tc.behavior)
+			if tc.redirectLocation != "" {
+				h.srv.mu.Lock()
+				h.srv.refreshRedirectLocation = tc.redirectLocation
+				h.srv.mu.Unlock()
+			}
+			seedCookie(t, h, initialCookie)
+
+			r1 := h.newRunner(t, nil)
+			res1, err1 := r1.Run(t.Context())
+			if !errors.Is(err1, ErrOutcomeUnknown) {
+				t.Fatalf("1st Run error = %v, want %v", err1, ErrOutcomeUnknown)
+			}
+			if !errors.Is(err1, mfclient.ErrUnacknowledgedRefresh) {
+				t.Fatalf("1st Run error = %v, want wrapped %v", err1, mfclient.ErrUnacknowledgedRefresh)
+			}
+			if res1.Outcome != OutcomeBlockedUnknown {
+				t.Fatalf("1st Run Outcome = %q, want %q", res1.Outcome, OutcomeBlockedUnknown)
+			}
+
+			h.srv.mu.Lock()
+			postsAfterR1 := h.srv.postCalls
+			signInGets := h.srv.signInGetCalls
+			h.srv.mu.Unlock()
+			if postsAfterR1 != 1 {
+				t.Fatalf("postCalls after 1st Run = %d, want 1", postsAfterR1)
+			}
+			if signInGets != 0 {
+				t.Fatalf("signInGetCalls = %d, want 0", signInGets)
+			}
+
+			rec, loadErr := h.store.LoadRefreshRecord()
+			if loadErr != nil {
+				t.Fatalf("LoadRefreshRecord: %v", loadErr)
+			}
+			if rec == nil || rec.Status != state.StatusOutcomeUnknown {
+				t.Fatalf("persisted record = %+v, want StatusOutcomeUnknown", rec)
+			}
+			if rec.LastErrorCategory != "unacknowledged_refresh" {
+				t.Fatalf("LastErrorCategory = %q, want %q", rec.LastErrorCategory, "unacknowledged_refresh")
+			}
+
+			// Same-day rerun stays blocked and sends 0 additional POSTs.
+			h.clk.Advance(time.Hour)
+			r2 := h.newRunner(t, nil)
+			res2, err2 := r2.Run(t.Context())
+			if !errors.Is(err2, ErrOutcomeUnknown) {
+				t.Fatalf("2nd Run error = %v, want %v", err2, ErrOutcomeUnknown)
+			}
+			if res2.Outcome != OutcomeBlockedUnknown {
+				t.Fatalf("2nd Run Outcome = %q, want %q", res2.Outcome, OutcomeBlockedUnknown)
+			}
+
+			h.srv.mu.Lock()
+			postsAfterR2 := h.srv.postCalls
+			h.srv.mu.Unlock()
+			if postsAfterR2 != 1 {
+				t.Fatalf("postCalls after 2nd Run = %d, want 1", postsAfterR2)
+			}
+		})
+	}
+}
+
+func TestAcceptance_Challenge202NeverRecordsAcknowledgement(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := newAcceptanceHarness(t, start)
+	const initialCookie = "saved-cookie-challenge-202"
+	h.srv.SetValidSession(initialCookie)
+	h.srv.SetRefreshBehavior(refreshChallenge202)
+	seedCookie(t, h, initialCookie)
+
+	r := h.newRunner(t, nil)
+	res, err := r.Run(t.Context())
+	if !errors.Is(err, mfclient.ErrInteractiveChallenge) {
+		t.Fatalf("Run error = %v, want %v", err, mfclient.ErrInteractiveChallenge)
+	}
+	if res.Outcome != OutcomeFailed {
+		t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeFailed)
+	}
+
+	h.srv.mu.Lock()
+	posts := h.srv.postCalls
+	signInGets := h.srv.signInGetCalls
+	h.srv.mu.Unlock()
+	if posts != 1 {
+		t.Fatalf("postCalls = %d, want 1", posts)
+	}
+	if signInGets != 0 {
+		t.Fatalf("signInGetCalls = %d, want 0", signInGets)
+	}
+
+	rec, loadErr := h.store.LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord: %v", loadErr)
+	}
+	if rec != nil {
+		t.Fatalf("expected no refresh record persisted on 202 challenge, got %+v", rec)
+	}
+
+	alerts := h.alerts.Alerts()
+	if len(alerts) != 1 || alerts[0].Key != "auth_interactive_challenge" {
+		t.Fatalf("alerts = %+v, want single auth_interactive_challenge alert", alerts)
 	}
 }

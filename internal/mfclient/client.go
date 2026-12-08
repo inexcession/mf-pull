@@ -215,11 +215,6 @@ func (c *Client) isAuthPath(rawPath string) bool {
 		return true
 	}
 
-	for seg := range strings.SplitSeq(trimmed, "/") {
-		if seg == "sign_in" || seg == "login" {
-			return true
-		}
-	}
 	return false
 }
 
