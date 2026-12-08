@@ -11,6 +11,13 @@ import (
 )
 
 func TestEnvStore(t *testing.T) {
+	for _, k := range []string{"MF_EMAIL", "MF_PASSWORD", "MF_TOTP_SEED", "CUSTOM_EMAIL"} {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatalf("Unsetenv(%s): %v", k, err)
+		}
+	}
+
 	store := NewEnvStore("")
 
 	if _, err := store.Email(t.Context()); !errors.Is(err, ErrSecretNotFound) {

@@ -2,6 +2,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/tls"
+	"crypto/x509"
 	"encoding/json"
 	"io"
 	"net"
@@ -138,6 +140,8 @@ func newFakeMFServer(t *testing.T, expectedTOTP string, rejectCreds bool) *fakeM
 }
 
 func TestStatusEmptyAndPopulated(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	fixedTime := time.Date(2026, 5, 10, 14, 0, 0, 0, time.UTC) // 2026-05-10 23:00 JST
 	clk := clock.NewFixed(fixedTime)
 
@@ -239,6 +243,8 @@ func TestStatusEmptyAndPopulated(t *testing.T) {
 }
 
 func TestImportSession(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	wantCookies := []state.StoredCookie{
 		{
 			Name:     "mf_session",
@@ -763,6 +769,8 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 }
 
 func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	fixedTime := time.Date(2026, 6, 1, 13, 30, 0, 0, time.UTC) // 2026-06-01 22:30 JST
 	clk := clock.NewFixed(fixedTime)
 	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
@@ -771,6 +779,7 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 	}
 
 	t.Run("check-login succeeds and does not submit refresh", func(t *testing.T) {
+		isolateOperatorEnv(t)
 		srv := newFakeMFServer(t, expectedTOTP, false)
 		stateDir := t.TempDir()
 
@@ -781,7 +790,13 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := runWithOptions(
 			t.Context(),
-			[]string{"check-login", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			[]string{
+				"check-login",
+				"-state-dir", stateDir,
+				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
+			},
 			runOptions{
 				stdin:      strings.NewReader(""),
 				stdout:     &stdout,
@@ -810,6 +825,7 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 	})
 
 	t.Run("refresh succeeds then skips same-day duplicate", func(t *testing.T) {
+		isolateOperatorEnv(t)
 		srv := newFakeMFServer(t, expectedTOTP, false)
 		stateDir := t.TempDir()
 
@@ -821,7 +837,12 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 		var stdout1, stderr1 bytes.Buffer
 		code1 := runWithOptions(
 			t.Context(),
-			[]string{"-state-dir", stateDir, "-base-url", srv.server.URL},
+			[]string{
+				"-state-dir", stateDir,
+				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
+			},
 			runOptions{
 				stdin:      strings.NewReader(""),
 				stdout:     &stdout1,
@@ -858,7 +879,13 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 		var stdout2, stderr2 bytes.Buffer
 		code2 := runWithOptions(
 			t.Context(),
-			[]string{"refresh", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			[]string{
+				"refresh",
+				"-state-dir", stateDir,
+				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
+			},
 			runOptions{
 				stdin:      strings.NewReader(""),
 				stdout:     &stdout2,
@@ -884,6 +911,7 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 	})
 
 	t.Run("rejected credentials returns exit code 1 and scrubs secrets", func(t *testing.T) {
+		isolateOperatorEnv(t)
 		srv := newFakeMFServer(t, expectedTOTP, true)
 		stateDir := t.TempDir()
 		secretsDir := t.TempDir()
@@ -906,6 +934,7 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 				"-state-dir", stateDir,
 				"-secrets-dir", secretsDir,
 				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
 				"-webhook-url", srv.server.URL + "/webhook",
 			},
 			runOptions{
@@ -943,6 +972,8 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 				"-state-dir", stateDir,
 				"-secrets-dir", secretsDir,
 				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
 			},
 			runOptions{
 				stdin:      strings.NewReader(""),
@@ -959,6 +990,8 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 }
 
 func TestRefreshWebhookRedactsTokensFromFailureLogs(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	fixedTime := time.Date(2026, 6, 1, 13, 30, 0, 0, time.UTC)
 	clk := clock.NewFixed(fixedTime)
 	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
@@ -982,6 +1015,7 @@ func TestRefreshWebhookRedactsTokensFromFailureLogs(t *testing.T) {
 	}
 
 	t.Run("malformed webhook URL", func(t *testing.T) {
+		isolateOperatorEnv(t)
 		srv := newFakeMFServer(t, expectedTOTP, true)
 		stateDir := t.TempDir()
 		secretsDir := writeCreds(t)
@@ -995,6 +1029,7 @@ func TestRefreshWebhookRedactsTokensFromFailureLogs(t *testing.T) {
 				"-state-dir", stateDir,
 				"-secrets-dir", secretsDir,
 				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
 				"-webhook-url", "https://hooks.example.com/services/" + dummyToken + "\n",
 			},
 			runOptions{
@@ -1020,6 +1055,7 @@ func TestRefreshWebhookRedactsTokensFromFailureLogs(t *testing.T) {
 	})
 
 	t.Run("unreachable webhook URL", func(t *testing.T) {
+		isolateOperatorEnv(t)
 		srv := newFakeMFServer(t, expectedTOTP, true)
 		stateDir := t.TempDir()
 		secretsDir := writeCreds(t)
@@ -1042,6 +1078,7 @@ func TestRefreshWebhookRedactsTokensFromFailureLogs(t *testing.T) {
 				"-state-dir", stateDir,
 				"-secrets-dir", secretsDir,
 				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
 				"-webhook-url", "https://" + addr + "/hooks/" + dummyPathToken + "?token=" + dummyQueryToken,
 			},
 			runOptions{
@@ -1068,6 +1105,8 @@ func TestRefreshWebhookRedactsTokensFromFailureLogs(t *testing.T) {
 }
 
 func TestCLIUsageAndFlagErrors(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	cases := []struct {
 		name string
 		args []string
@@ -1103,7 +1142,25 @@ func unsetEnvForTest(t *testing.T, keys ...string) {
 	}
 }
 
+func isolateOperatorEnv(t *testing.T) {
+	t.Helper()
+	unsetEnvForTest(
+		t,
+		"MF_ENV_FILE",
+		"MF_STATE_DIR",
+		"MF_SECRETS_DIR",
+		"MF_BASE_URL",
+		"MF_ID_BASE_URL",
+		"MF_ALERT_WEBHOOK_URL",
+		"MF_EMAIL",
+		"MF_PASSWORD",
+		"MF_TOTP_SEED",
+	)
+}
+
 func TestEnvFileLoading(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	fixedTime := time.Date(2026, 6, 2, 13, 30, 0, 0, time.UTC)
 	clk := clock.NewFixed(fixedTime)
 	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
@@ -1111,7 +1168,17 @@ func TestEnvFileLoading(t *testing.T) {
 		t.Fatalf("totp.Generate: %v", err)
 	}
 
-	envKeys := []string{"MF_EMAIL", "MF_PASSWORD", "MF_TOTP_SEED", "MF_STATE_DIR", "MF_ENV_FILE"}
+	envKeys := []string{
+		"MF_ENV_FILE",
+		"MF_STATE_DIR",
+		"MF_SECRETS_DIR",
+		"MF_BASE_URL",
+		"MF_ID_BASE_URL",
+		"MF_ALERT_WEBHOOK_URL",
+		"MF_EMAIL",
+		"MF_PASSWORD",
+		"MF_TOTP_SEED",
+	}
 
 	t.Run("explicit env-file loads credentials and state-dir", func(t *testing.T) {
 		unsetEnvForTest(t, envKeys...)
@@ -1131,7 +1198,13 @@ func TestEnvFileLoading(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := runWithOptions(
 			t.Context(),
-			[]string{"refresh", "-env-file", envPath, "-base-url", srv.server.URL},
+			[]string{
+				"refresh",
+				"-env-file", envPath,
+				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
+			},
 			runOptions{
 				stdin:      strings.NewReader(""),
 				stdout:     &stdout,
@@ -1178,7 +1251,12 @@ func TestEnvFileLoading(t *testing.T) {
 		var stdout, stderr bytes.Buffer
 		code := runWithOptions(
 			t.Context(),
-			[]string{"check-login", "-base-url", srv.server.URL},
+			[]string{
+				"check-login",
+				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
+			},
 			runOptions{
 				stdin:      strings.NewReader(""),
 				stdout:     &stdout,
@@ -1369,6 +1447,8 @@ func TestEnvFileLoading(t *testing.T) {
 }
 
 func TestStateLockSerialization(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	fixedTime := time.Date(2026, 6, 3, 13, 30, 0, 0, time.UTC) // 2026-06-03 22:30 JST
 	clk := clock.NewFixed(fixedTime)
 	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
@@ -1377,6 +1457,7 @@ func TestStateLockSerialization(t *testing.T) {
 	}
 
 	t.Run("locked state dir blocks import-session without modifying cookies.json", func(t *testing.T) {
+		isolateOperatorEnv(t)
 		stateDir := t.TempDir()
 		origCookies := []state.StoredCookie{
 			{Name: "mf_session", Value: "existing-cookie-keep-me", Path: "/", Domain: "moneyforward.com"},
@@ -1417,6 +1498,7 @@ func TestStateLockSerialization(t *testing.T) {
 	})
 
 	t.Run("locked state dir skips refresh with exit 0 and fails check-login with exit 1", func(t *testing.T) {
+		isolateOperatorEnv(t)
 		stateDir := t.TempDir()
 		srv := newFakeMFServer(t, expectedTOTP, false)
 
@@ -1435,7 +1517,13 @@ func TestStateLockSerialization(t *testing.T) {
 		var refreshStdout, refreshStderr bytes.Buffer
 		refreshCode := runWithOptions(
 			t.Context(),
-			[]string{"refresh", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			[]string{
+				"refresh",
+				"-state-dir", stateDir,
+				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
+			},
 			runOptions{
 				stdin:      strings.NewReader(""),
 				stdout:     &refreshStdout,
@@ -1458,7 +1546,13 @@ func TestStateLockSerialization(t *testing.T) {
 		var checkStdout, checkStderr bytes.Buffer
 		checkCode := runWithOptions(
 			t.Context(),
-			[]string{"check-login", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			[]string{
+				"check-login",
+				"-state-dir", stateDir,
+				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
+			},
 			runOptions{
 				stdin:      strings.NewReader(""),
 				stdout:     &checkStdout,
@@ -1476,6 +1570,7 @@ func TestStateLockSerialization(t *testing.T) {
 	})
 
 	t.Run("refresh loads cookies imported before it runs without nested lock errors", func(t *testing.T) {
+		isolateOperatorEnv(t)
 		stateDir := t.TempDir()
 		srv := newFakeMFServer(t, expectedTOTP, false)
 
@@ -1508,7 +1603,13 @@ func TestStateLockSerialization(t *testing.T) {
 		var refreshStdout, refreshStderr bytes.Buffer
 		refreshCode := runWithOptions(
 			t.Context(),
-			[]string{"refresh", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			[]string{
+				"refresh",
+				"-state-dir", stateDir,
+				"-base-url", srv.server.URL,
+				"-id-base-url", srv.server.URL,
+				"-webhook-url", "",
+			},
 			runOptions{
 				stdin:      strings.NewReader(""),
 				stdout:     &refreshStdout,
@@ -1538,6 +1639,8 @@ func TestStateLockSerialization(t *testing.T) {
 }
 
 func TestCheckLoginUsesEmptyCookieJarEvenWhenValidSessionSaved(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	fixedTime := time.Date(2026, 6, 4, 13, 30, 0, 0, time.UTC) // 2026-06-04 22:30 JST
 	clk := clock.NewFixed(fixedTime)
 	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
@@ -1642,7 +1745,13 @@ func TestCheckLoginUsesEmptyCookieJarEvenWhenValidSessionSaved(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	failCode := runWithOptions(
 		t.Context(),
-		[]string{"check-login", "-state-dir", stateDir, "-base-url", srv.URL},
+		[]string{
+			"check-login",
+			"-state-dir", stateDir,
+			"-base-url", srv.URL,
+			"-id-base-url", srv.URL,
+			"-webhook-url", "",
+		},
 		runOptions{
 			stdin:      strings.NewReader(""),
 			stdout:     &stdout,
@@ -1675,7 +1784,13 @@ func TestCheckLoginUsesEmptyCookieJarEvenWhenValidSessionSaved(t *testing.T) {
 	stderr.Reset()
 	okCode := runWithOptions(
 		t.Context(),
-		[]string{"check-login", "-state-dir", stateDir, "-base-url", srv.URL},
+		[]string{
+			"check-login",
+			"-state-dir", stateDir,
+			"-base-url", srv.URL,
+			"-id-base-url", srv.URL,
+			"-webhook-url", "",
+		},
 		runOptions{
 			stdin:      strings.NewReader(""),
 			stdout:     &stdout,
@@ -1698,6 +1813,8 @@ func TestCheckLoginUsesEmptyCookieJarEvenWhenValidSessionSaved(t *testing.T) {
 }
 
 func TestRefreshRejectsStateReuseAcrossEndpoints(t *testing.T) {
+	isolateOperatorEnv(t)
+
 	fixedTime := time.Date(2026, 6, 5, 13, 30, 0, 0, time.UTC) // 2026-06-05 22:30 JST
 	clk := clock.NewFixed(fixedTime)
 	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
@@ -1798,5 +1915,159 @@ func TestRefreshRejectsStateReuseAcrossEndpoints(t *testing.T) {
 	}
 	if _, statErr := os.Stat(filepath.Join(stateDir, "alert-state.json")); !os.IsNotExist(statErr) {
 		t.Fatalf("alert-state.json should not be created on endpoint mismatch, stat err = %v", statErr)
+	}
+}
+
+func TestOfflineCLIIsolationWithOperatorEnv(t *testing.T) {
+	t.Chdir(t.TempDir())
+
+	fixedTime := time.Date(2026, 6, 5, 13, 30, 0, 0, time.UTC) // 2026-06-05 22:30 JST
+	clk := clock.NewFixed(fixedTime)
+	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
+	if err != nil {
+		t.Fatalf("totp.Generate: %v", err)
+	}
+
+	var operatorHits atomic.Int32
+	operatorSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		operatorHits.Add(1)
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer operatorSrv.Close()
+
+	operatorStateDir := filepath.Join(t.TempDir(), "operator-state")
+	operatorSecretsDir := filepath.Join(t.TempDir(), "operator-secrets")
+	operatorEnvFile := filepath.Join(t.TempDir(), "nonexistent-operator.env")
+
+	t.Setenv("MF_BASE_URL", operatorSrv.URL)
+	t.Setenv("MF_ID_BASE_URL", operatorSrv.URL)
+	t.Setenv("MF_ALERT_WEBHOOK_URL", operatorSrv.URL+"/operator-webhook")
+	t.Setenv("MF_SECRETS_DIR", operatorSecretsDir)
+	t.Setenv("MF_ENV_FILE", operatorEnvFile)
+	t.Setenv("MF_STATE_DIR", operatorStateDir)
+	t.Setenv("MF_EMAIL", "operator@example.invalid")
+	t.Setenv("MF_PASSWORD", "operator-password")
+	t.Setenv("MF_TOTP_SEED", "AAAAAAAAAAAAAAAA")
+
+	secretsDir := t.TempDir()
+	if writeErr := os.WriteFile(filepath.Join(secretsDir, "email"), []byte(testEmail), 0o600); writeErr != nil {
+		t.Fatalf("write email secret: %v", writeErr)
+	}
+	if writeErr := os.WriteFile(filepath.Join(secretsDir, "password"), []byte(testPassword), 0o600); writeErr != nil {
+		t.Fatalf("write password secret: %v", writeErr)
+	}
+	if writeErr := os.WriteFile(filepath.Join(secretsDir, "totp_seed"), []byte(testTOTPSeed), 0o600); writeErr != nil {
+		t.Fatalf("write totp_seed secret: %v", writeErr)
+	}
+
+	okSrv := newFakeMFServer(t, expectedTOTP, false)
+	rejectSrv := newFakeMFServer(t, expectedTOTP, true)
+
+	certPool := x509.NewCertPool()
+	certPool.AddCert(operatorSrv.Certificate())
+	certPool.AddCert(okSrv.server.Certificate())
+	certPool.AddCert(rejectSrv.server.Certificate())
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				RootCAs:    certPool,
+				MinVersion: tls.VersionTLS12,
+			},
+		},
+	}
+	defer httpClient.CloseIdleConnections()
+
+	// 1. Pinned refresh succeeds against local fixture without touching operator endpoints or dirs.
+	refreshStateDir := t.TempDir()
+	var refreshStdout, refreshStderr bytes.Buffer
+	refreshCode := runWithOptions(
+		t.Context(),
+		[]string{
+			"refresh",
+			"-state-dir", refreshStateDir,
+			"-secrets-dir", secretsDir,
+			"-env-file", "",
+			"-base-url", okSrv.server.URL,
+			"-id-base-url", okSrv.server.URL,
+			"-webhook-url", "",
+		},
+		runOptions{
+			stdin:      strings.NewReader(""),
+			stdout:     &refreshStdout,
+			stderr:     &refreshStderr,
+			httpClient: httpClient,
+			clock:      clk,
+		},
+	)
+	if refreshCode != exitSuccess {
+		t.Fatalf("refresh exit code = %d, want %d; stderr=%s", refreshCode, exitSuccess, refreshStderr.String())
+	}
+	if okSrv.refreshCalls.Load() != 1 {
+		t.Errorf("okSrv.refreshCalls = %d, want 1", okSrv.refreshCalls.Load())
+	}
+
+	// 2. Pinned refresh credential failure triggers an alert via log notifier, never MF_ALERT_WEBHOOK_URL.
+	failStateDir := t.TempDir()
+	var failStdout, failStderr bytes.Buffer
+	failCode := runWithOptions(
+		t.Context(),
+		[]string{
+			"refresh",
+			"-state-dir", failStateDir,
+			"-secrets-dir", secretsDir,
+			"-env-file", "",
+			"-base-url", rejectSrv.server.URL,
+			"-id-base-url", rejectSrv.server.URL,
+			"-webhook-url", "",
+		},
+		runOptions{
+			stdin:      strings.NewReader(""),
+			stdout:     &failStdout,
+			stderr:     &failStderr,
+			httpClient: httpClient,
+			clock:      clk,
+		},
+	)
+	if failCode != exitRuntime {
+		t.Fatalf("rejected refresh exit code = %d, want %d; stderr=%s", failCode, exitRuntime, failStderr.String())
+	}
+	if !strings.Contains(failStderr.String(), "auth_invalid_credentials") {
+		t.Errorf("expected log alert in stderr when -webhook-url is pinned empty; stderr=%s", failStderr.String())
+	}
+
+	// 3. Pinned check-login succeeds against local fixture without hitting operator endpoints.
+	checkStateDir := t.TempDir()
+	var checkStdout, checkStderr bytes.Buffer
+	checkCode := runWithOptions(
+		t.Context(),
+		[]string{
+			"check-login",
+			"-state-dir", checkStateDir,
+			"-secrets-dir", secretsDir,
+			"-env-file", "",
+			"-base-url", okSrv.server.URL,
+			"-id-base-url", okSrv.server.URL,
+			"-webhook-url", "",
+		},
+		runOptions{
+			stdin:      strings.NewReader(""),
+			stdout:     &checkStdout,
+			stderr:     &checkStderr,
+			httpClient: httpClient,
+			clock:      clk,
+		},
+	)
+	if checkCode != exitSuccess {
+		t.Fatalf("check-login exit code = %d, want %d; stderr=%s", checkCode, exitSuccess, checkStderr.String())
+	}
+	if okSrv.refreshCalls.Load() != 1 {
+		t.Errorf("okSrv.refreshCalls after check-login = %d, want 1", okSrv.refreshCalls.Load())
+	}
+
+	if operatorHits.Load() != 0 {
+		t.Fatalf("operator endpoint/webhook received %d hits, want 0", operatorHits.Load())
+	}
+	if _, statErr := os.Stat(operatorStateDir); !os.IsNotExist(statErr) {
+		t.Fatalf("operator MF_STATE_DIR %q should not exist, stat err = %v", operatorStateDir, statErr)
 	}
 }
