@@ -183,14 +183,18 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if inRefreshRequest(req.Context()) {
 		return http.ErrUseLastResponse
 	}
-	if inSignInFlow(req.Context()) {
-		if !c.isAllowedOrigin(req.URL) {
-			target := ""
-			if req.URL != nil {
-				target = req.URL.Redacted()
-			}
-			return c.scrubber.ScrubError(fmt.Errorf("%w: sign-in redirect target %q", errDisallowedOrigin, target))
+	if !c.isAllowedOrigin(req.URL) {
+		target := ""
+		if req.URL != nil {
+			target = req.URL.Redacted()
 		}
+		kind := "redirect target"
+		if inSignInFlow(req.Context()) {
+			kind = "sign-in redirect target"
+		}
+		return c.scrubber.ScrubError(fmt.Errorf("%w: %s %q", errDisallowedOrigin, kind, target))
+	}
+	if inSignInFlow(req.Context()) {
 		return nil
 	}
 	if c.isSignInRedirect(req.URL) {
@@ -200,7 +204,7 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 }
 
 func (c *Client) isSignInRedirect(u *url.URL) bool {
-	if u == nil {
+	if u == nil || !c.isAllowedOrigin(u) {
 		return false
 	}
 	if c.isConfirmedSignInRedirect(u) {
@@ -344,11 +348,6 @@ func (c *Client) doAndRead(
 		return httpResult{}, c.scrubber.ScrubError(fmt.Errorf("%w: read response body: %w", ErrTransportInterrupted, err))
 	}
 
-	bodyStr := string(rawBody)
-	if token := extractMetaCSRFToken(bodyStr); token != "" {
-		c.setCSRFToken(token)
-	}
-
 	var finalURL *url.URL
 	if resp.Request != nil {
 		finalURL = resp.Request.URL
@@ -356,6 +355,13 @@ func (c *Client) doAndRead(
 	var location *url.URL
 	if loc, locErr := resp.Location(); locErr == nil {
 		location = loc
+	}
+
+	bodyStr := string(rawBody)
+	if finalURL != nil && c.isAllowedOrigin(finalURL) {
+		if token := extractMetaCSRFToken(bodyStr); token != "" {
+			c.setCSRFToken(token)
+		}
 	}
 
 	return httpResult{

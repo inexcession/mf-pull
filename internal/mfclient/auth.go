@@ -21,8 +21,13 @@ func (c *Client) CheckSession(ctx context.Context) error {
 		return err
 	}
 
-	if isRedirectStatus(res.statusCode) ||
-		res.statusCode == http.StatusUnauthorized ||
+	if isRedirectStatus(res.statusCode) {
+		if res.location != nil && !c.isAllowedOrigin(res.location) {
+			return c.scrubber.ScrubError(fmt.Errorf("%w: session check redirect target %q", errDisallowedOrigin, res.location.Redacted()))
+		}
+		return ErrSessionExpired
+	}
+	if res.statusCode == http.StatusUnauthorized ||
 		res.statusCode == http.StatusForbidden {
 		return ErrSessionExpired
 	}
@@ -40,6 +45,13 @@ func (c *Client) CheckSession(ctx context.Context) error {
 	}
 
 	if res.statusCode == http.StatusOK && isAuthenticatedPage(res.body) {
+		if res.finalURL == nil || !sameOrigin(res.finalURL, c.baseURL) {
+			target := ""
+			if res.finalURL != nil {
+				target = res.finalURL.Redacted()
+			}
+			return c.scrubber.ScrubError(fmt.Errorf("%w: session verification final URL %q", errDisallowedOrigin, target))
+		}
 		return nil
 	}
 

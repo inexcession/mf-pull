@@ -276,6 +276,123 @@ func TestCheckSession(t *testing.T) {
 			t.Fatalf("CheckSession() error = %v, want status 429", err)
 		}
 	})
+
+	t.Run("302 redirect to off-origin authenticated page is rejected", func(t *testing.T) {
+		var offOriginHits atomic.Int32
+		offOriginSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			offOriginHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body data-mf-authenticated="true">Spoofed</body></html>`))
+		}))
+		defer offOriginSrv.Close()
+
+		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, offOriginSrv.URL+"/accounts", http.StatusFound)
+		}))
+		defer appSrv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: appSrv.URL},
+			HTTPClient: newTestTLSClient(appSrv, offOriginSrv),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		err = c.CheckSession(t.Context())
+		if !errors.Is(err, errDisallowedOrigin) {
+			t.Fatalf("CheckSession() error = %v, want %v", err, errDisallowedOrigin)
+		}
+		if offOriginHits.Load() != 0 {
+			t.Fatalf("off-origin server received %d requests, want 0", offOriginHits.Load())
+		}
+	})
+
+	t.Run("302 redirect to off-origin sign_in is rejected", func(t *testing.T) {
+		var offOriginHits atomic.Int32
+		offOriginSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			offOriginHits.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer offOriginSrv.Close()
+
+		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, offOriginSrv.URL+"/sign_in", http.StatusFound)
+		}))
+		defer appSrv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: appSrv.URL},
+			HTTPClient: newTestTLSClient(appSrv, offOriginSrv),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		err = c.CheckSession(t.Context())
+		if !errors.Is(err, errDisallowedOrigin) {
+			t.Fatalf("CheckSession() error = %v, want %v", err, errDisallowedOrigin)
+		}
+		if offOriginHits.Load() != 0 {
+			t.Fatalf("off-origin server received %d requests, want 0", offOriginHits.Load())
+		}
+	})
+
+	t.Run("HTTP 200 authenticated response from non-BaseURL finalURL is rejected", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			finalURL string
+		}{
+			{
+				name:     "off-origin final URL",
+				finalURL: "https://evil.example/accounts",
+			},
+			{
+				name:     "IDBaseURL final URL distinct from BaseURL",
+				finalURL: "https://id.example.test/accounts",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				spoofedURL, parseErr := url.Parse(tc.finalURL)
+				if parseErr != nil {
+					t.Fatalf("url.Parse(%q) error = %v", tc.finalURL, parseErr)
+				}
+
+				c, err := New(Config{
+					Endpoints: Endpoints{
+						BaseURL:   "https://app.example.test",
+						IDBaseURL: "https://id.example.test",
+					},
+					HTTPClient: &http.Client{
+						Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+							spoofReq := req.Clone(req.Context())
+							spoofReq.URL = spoofedURL
+							return &http.Response{
+								StatusCode: http.StatusOK,
+								Body:       ioNopCloser(`<html><head><meta name="csrf-token" content="spoofed-csrf"></head><body data-mf-authenticated="true">OK</body></html>`),
+								Header:     make(http.Header),
+								Request:    spoofReq,
+							}, nil
+						}),
+					},
+				})
+				if err != nil {
+					t.Fatalf("New() error = %v", err)
+				}
+				c.setCSRFToken("original-csrf")
+
+				err = c.CheckSession(t.Context())
+				if !errors.Is(err, errDisallowedOrigin) {
+					t.Fatalf("CheckSession() error = %v, want %v", err, errDisallowedOrigin)
+				}
+				if tc.name == "off-origin final URL" && c.getCSRFToken() != "original-csrf" {
+					t.Fatalf("csrfToken = %q, want %q", c.getCSRFToken(), "original-csrf")
+				}
+			})
+		}
+	})
 }
 
 func TestSignIn_FullFlowWithTOTPAndCookieRotation(t *testing.T) {
