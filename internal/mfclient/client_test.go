@@ -445,6 +445,198 @@ func TestSignIn_FullFlowWithTOTPAndCookieRotation(t *testing.T) {
 	}
 }
 
+func TestSignIn_StageSpecificFormAndFieldSelection(t *testing.T) {
+	fixedNow := time.Date(2026, 6, 1, 12, 0, 15, 0, time.UTC)
+	clk := clock.NewFixed(fixedNow)
+	seed := "JBSWY3DPEHPK3PXP"
+	expectedTOTP, err := totp.Generate(seed, fixedNow)
+	if err != nil {
+		t.Fatalf("totp.Generate() error = %v", err)
+	}
+
+	const (
+		userEmail    = "alice@example.com"
+		userPassword = "super-secret-password-99"
+	)
+
+	var searchHits atomic.Int32
+	var noticeHits atomic.Int32
+	var passwordHits atomic.Int32
+	var totpHits atomic.Int32
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`
+				<html>
+				<body data-mf-page="sign_in">
+					<header>
+						<form action="/search" method="get">
+							<input type="text" name="q">
+							<input type="submit" value="Search">
+						</form>
+					</header>
+					<form action="/notice/dismiss" method="post">
+						<input type="hidden" name="authenticity_token" value="wrong-csrf-notice">
+						<input type="text" name="feedback_note">
+					</form>
+					<form action="/sign_in/password" method="post">
+						<input type="hidden" name="authenticity_token" value="form-csrf-pw">
+						<input type="text" name="password_hint_note">
+						<input type="email" name="mfid_user[email]">
+						<input type="password" name="mfid_user[password]">
+					</form>
+				</body>
+				</html>
+			`))
+
+		case r.URL.Path == "/search":
+			searchHits.Add(1)
+			http.NotFound(w, r)
+
+		case r.URL.Path == "/notice/dismiss":
+			noticeHits.Add(1)
+			http.NotFound(w, r)
+
+		case r.Method == http.MethodPost && r.URL.Path == "/sign_in/password":
+			passwordHits.Add(1)
+			if parseErr := r.ParseForm(); parseErr != nil {
+				t.Fatalf("ParseForm error = %v", parseErr)
+			}
+			if got := r.FormValue("authenticity_token"); got != "form-csrf-pw" {
+				t.Fatalf("password csrf = %q, want %q", got, "form-csrf-pw")
+			}
+			if got := r.FormValue("mfid_user[email]"); got != userEmail {
+				t.Fatalf("email = %q, want %q", got, userEmail)
+			}
+			if got := r.FormValue("mfid_user[password]"); got != userPassword {
+				t.Fatalf("password = %q, want %q", got, userPassword)
+			}
+			if got := r.FormValue("password_hint_note"); got != "" {
+				t.Fatalf("unexpected password_hint_note = %q", got)
+			}
+
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`
+				<html>
+				<body data-mf-page="totp">
+					<header>
+						<form action="/search" method="get">
+							<input type="text" name="q">
+						</form>
+					</header>
+					<form action="/help/feedback" method="post">
+						<input type="hidden" name="authenticity_token" value="wrong-csrf-totp">
+						<input type="text" name="comment">
+					</form>
+					<form action="/sign_in/totp" method="post">
+						<input type="hidden" name="authenticity_token" value="form-csrf-totp">
+						<input type="text" name="device_note">
+						<input type="text" name="otp_attempt">
+					</form>
+				</body>
+				</html>
+			`))
+
+		case r.Method == http.MethodPost && r.URL.Path == "/sign_in/totp":
+			totpHits.Add(1)
+			if parseErr := r.ParseForm(); parseErr != nil {
+				t.Fatalf("ParseForm error = %v", parseErr)
+			}
+			if got := r.FormValue("authenticity_token"); got != "form-csrf-totp" {
+				t.Fatalf("totp csrf = %q, want %q", got, "form-csrf-totp")
+			}
+			if got := r.FormValue("otp_attempt"); got != expectedTOTP {
+				t.Fatalf("otp_attempt = %q, want %q", got, expectedTOTP)
+			}
+			if got := r.FormValue("q"); got != "" {
+				t.Fatalf("unexpected q = %q", got)
+			}
+			if got := r.FormValue("device_note"); got != "" {
+				t.Fatalf("unexpected device_note = %q", got)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body>Signed in</body></html>`))
+
+		case r.Method == http.MethodGet && r.URL.Path == "/accounts":
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body data-mf-authenticated="true">OK</body></html>`))
+
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	c, err := New(Config{
+		Endpoints:  Endpoints{BaseURL: srv.URL},
+		HTTPClient: srv.Client(),
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	creds := &stubSecretStore{
+		email:    userEmail,
+		password: userPassword,
+		totpSeed: seed,
+	}
+	if err := c.SignIn(t.Context(), creds); err != nil {
+		t.Fatalf("SignIn() error = %v", err)
+	}
+	if searchHits.Load() != 0 {
+		t.Fatalf("/search hits = %d, want 0", searchHits.Load())
+	}
+	if noticeHits.Load() != 0 {
+		t.Fatalf("/notice/dismiss hits = %d, want 0", noticeHits.Load())
+	}
+	if passwordHits.Load() != 1 || totpHits.Load() != 1 {
+		t.Fatalf("hits password=%d totp=%d, want (1, 1)", passwordHits.Load(), totpHits.Load())
+	}
+}
+
+func TestExtractForms_EdgeCases(t *testing.T) {
+	t.Run("autocomplete one-time-code preferred over earlier generic text", func(t *testing.T) {
+		body := `<form action="/verify" method="post">
+			<input type="hidden" name="code" value="ignored-hidden">
+			<input type="text" name="note">
+			<input type="tel" name="challenge_digits" autocomplete="one-time-code">
+		</form>`
+		pf := extractTOTPForm(body)
+		if pf.otpField != "challenge_digits" {
+			t.Fatalf("otpField = %q, want challenge_digits", pf.otpField)
+		}
+	})
+
+	t.Run("ignores non-data input types for email and password", func(t *testing.T) {
+		body := `<form action="/login" method="post">
+			<input type="hidden" name="email" value="stale@example.com">
+			<input type="submit" name="password" value="Submit">
+			<input type="text" name="password_hint">
+			<input type="email" name="user_mail">
+			<input type="password" name="user_secret">
+		</form>`
+		pf := extractPasswordForm(body)
+		if pf.emailField != "user_mail" {
+			t.Fatalf("emailField = %q, want user_mail", pf.emailField)
+		}
+		if pf.passwordField != "user_secret" {
+			t.Fatalf("passwordField = %q, want user_secret", pf.passwordField)
+		}
+	})
+
+	t.Run("fallback without form element uses document inputs and meta csrf", func(t *testing.T) {
+		body := `<html><head><meta name="csrf-token" content="meta-tok"></head>
+			<body><input type="email" name="login_email"><input type="password" name="login_pass"></body></html>`
+		pf := extractPasswordForm(body)
+		if pf.csrfToken != "meta-tok" || pf.emailField != "login_email" || pf.passwordField != "login_pass" {
+			t.Fatalf("parsedForm = %+v, unexpected fallback result", pf)
+		}
+	})
+}
+
 func TestSignIn_Errors(t *testing.T) {
 	t.Run("rejected password 401", func(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

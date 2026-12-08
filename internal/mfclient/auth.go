@@ -69,7 +69,7 @@ func (c *Client) SignIn(ctx context.Context, creds secrets.Store) error {
 		return c.scrubber.ScrubError(fmt.Errorf("sign-in page returned status %d", res1.statusCode))
 	}
 
-	form1 := extractForm(res1.body)
+	form1 := extractPasswordForm(res1.body)
 	postURL, err := resolveActionURL(res1.finalURL, c.idURL, form1.action, c.endpoints.PasswordSubmitPath)
 	if err != nil {
 		return c.scrubber.ScrubError(err)
@@ -140,7 +140,7 @@ func (c *Client) submitTOTP(
 	creds secrets.Store,
 	totpPage httpResult,
 ) error {
-	totpForm := extractForm(totpPage.body)
+	totpForm := extractTOTPForm(totpPage.body)
 	totpPostURL, err := resolveActionURL(totpPage.finalURL, c.idURL, totpForm.action, c.endpoints.TOTPSubmitPath)
 	if err != nil {
 		return c.scrubber.ScrubError(err)

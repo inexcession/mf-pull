@@ -78,79 +78,216 @@ func extractMetaCSRFTokenFromDoc(doc *html.Node) string {
 	return ""
 }
 
-func extractForm(body string) parsedForm {
+type formCandidate struct {
+	action           string
+	method           string
+	csrfToken        string
+	emailField       string
+	passwordField    string
+	passwordByType   bool
+	explicitOTPField string
+	genericOTPField  string
+}
+
+func extractPasswordForm(body string) parsedForm {
+	return extractBestForm(body, scorePasswordForm)
+}
+
+func extractTOTPForm(body string) parsedForm {
+	return extractBestForm(body, scoreTOTPForm)
+}
+
+func extractBestForm(body string, scoreFn func(formCandidate) int) parsedForm {
 	doc := parseHTML(body)
 	if doc == nil {
 		return parsedForm{}
 	}
 
-	var best parsedForm
+	var best formCandidate
+	bestScore := 0
 	foundForm := false
-
-	inspectInputs := func(root *html.Node, pf *parsedForm) {
-		for n := range root.Descendants() {
-			if n.Type != html.ElementNode || n.Data != "input" {
-				continue
-			}
-			name, _ := attrValue(n, "name")
-			if name == "" {
-				continue
-			}
-			lowerName := strings.ToLower(name)
-			rawType, _ := attrValue(n, "type")
-			inputType := strings.ToLower(rawType)
-			val, _ := attrValue(n, "value")
-
-			if lowerName == "authenticity_token" && val != "" {
-				if pf.csrfToken == "" {
-					pf.csrfToken = val
-				}
-				continue
-			}
-			if inputType == "email" || strings.Contains(lowerName, "email") {
-				if pf.emailField == "" {
-					pf.emailField = name
-				}
-				continue
-			}
-			if inputType == "password" || strings.Contains(lowerName, "password") {
-				if pf.passwordField == "" {
-					pf.passwordField = name
-				}
-				continue
-			}
-			if isOTPFieldName(lowerName) || (isTextualInputType(inputType) && !isIgnoredFormField(lowerName)) {
-				if pf.otpField == "" {
-					pf.otpField = name
-				}
-			}
-		}
-	}
 
 	for n := range doc.Descendants() {
 		if n.Type != html.ElementNode || n.Data != "form" {
 			continue
 		}
-		action, _ := attrValue(n, "action")
-		pf := parsedForm{action: action}
-		inspectInputs(n, &pf)
-		if !foundForm || (best.action == "" && pf.action != "") || pf.passwordField != "" || pf.otpField != "" {
-			best = pf
+		candidate := parseFormCandidate(n)
+		score := scoreFn(candidate)
+		if !foundForm || score > bestScore {
+			best = candidate
+			bestScore = score
 			foundForm = true
-			if pf.passwordField != "" || pf.otpField != "" {
-				break
-			}
 		}
 	}
 
 	if !foundForm {
-		inspectInputs(doc, &best)
+		best = parseFormCandidate(doc)
 	}
-
 	if best.csrfToken == "" {
 		best.csrfToken = extractMetaCSRFTokenFromDoc(doc)
 	}
-	return best
+
+	otpField := best.explicitOTPField
+	if otpField == "" {
+		otpField = best.genericOTPField
+	}
+	return parsedForm{
+		action:        best.action,
+		csrfToken:     best.csrfToken,
+		emailField:    best.emailField,
+		passwordField: best.passwordField,
+		otpField:      otpField,
+	}
+}
+
+func parseFormCandidate(root *html.Node) formCandidate {
+	var c formCandidate
+	if root.Type == html.ElementNode && root.Data == "form" {
+		c.action, _ = attrValue(root, "action")
+		method, _ := attrValue(root, "method")
+		c.method = strings.ToLower(strings.TrimSpace(method))
+	}
+
+	for n := range root.Descendants() {
+		if n.Type != html.ElementNode || n.Data != "input" {
+			continue
+		}
+		name, _ := attrValue(n, "name")
+		if name == "" {
+			continue
+		}
+		lowerName := strings.ToLower(name)
+		rawType, _ := attrValue(n, "type")
+		inputType := strings.ToLower(rawType)
+		val, _ := attrValue(n, "value")
+
+		if lowerName == "authenticity_token" && val != "" {
+			if c.csrfToken == "" {
+				c.csrfToken = val
+			}
+			continue
+		}
+		if isNonDataInputType(inputType) {
+			continue
+		}
+		if inputType == "email" || strings.Contains(lowerName, "email") {
+			if c.emailField == "" {
+				c.emailField = name
+			}
+			continue
+		}
+		if inputType == "password" {
+			if !c.passwordByType {
+				c.passwordField = name
+				c.passwordByType = true
+			}
+			continue
+		}
+		if strings.Contains(lowerName, "password") {
+			if c.passwordField == "" {
+				c.passwordField = name
+			}
+			continue
+		}
+		autocomplete, _ := attrValue(n, "autocomplete")
+		if isOTPFieldName(lowerName) || strings.EqualFold(autocomplete, "one-time-code") {
+			if c.explicitOTPField == "" {
+				c.explicitOTPField = name
+			}
+			continue
+		}
+		if isTextualInputType(inputType) && !isIgnoredFormField(lowerName) {
+			if c.genericOTPField == "" {
+				c.genericOTPField = name
+			}
+		}
+	}
+
+	return c
+}
+
+func scorePasswordForm(c formCandidate) int {
+	score := 0
+	if c.passwordField != "" {
+		score += 100
+	}
+	if c.emailField != "" {
+		score += 30
+	}
+	if isAuthLikeAction(c.action) {
+		score += 25
+	}
+	switch c.method {
+	case "post":
+		score += 10
+	case "get":
+		score -= 20
+	}
+	if isSearchLikeAction(c.action) {
+		score -= 50
+	}
+	if c.csrfToken != "" {
+		score += 5
+	}
+	if c.action != "" {
+		score += 2
+	}
+	return score
+}
+
+func scoreTOTPForm(c formCandidate) int {
+	score := 0
+	if c.explicitOTPField != "" {
+		score += 100
+	}
+	if isTOTPLikeAction(c.action) {
+		score += 40
+	}
+	switch c.method {
+	case "post":
+		score += 15
+	case "get":
+		score -= 25
+	}
+	if isSearchLikeAction(c.action) {
+		score -= 50
+	}
+	if c.passwordField != "" {
+		score -= 30
+	}
+	if c.genericOTPField != "" {
+		score += 10
+	}
+	if c.csrfToken != "" {
+		score += 5
+	}
+	if c.action != "" {
+		score += 2
+	}
+	return score
+}
+
+func isAuthLikeAction(action string) bool {
+	lower := strings.ToLower(action)
+	return containsAny(lower, "sign_in", "signin", "login", "mfid", "password", "auth", "session")
+}
+
+func isTOTPLikeAction(action string) bool {
+	lower := strings.ToLower(action)
+	return containsAny(lower, "totp", "otp", "two_factor", "two-factor", "2fa", "mfa", "verify")
+}
+
+func isSearchLikeAction(action string) bool {
+	return strings.Contains(strings.ToLower(action), "search")
+}
+
+func isNonDataInputType(inputType string) bool {
+	switch inputType {
+	case "hidden", "submit", "button", "reset", "image", "checkbox", "radio", "file":
+		return true
+	default:
+		return false
+	}
 }
 
 func isOTPFieldName(lowerName string) bool {
