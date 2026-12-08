@@ -5,10 +5,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -418,4 +421,100 @@ func TestLogNotifier(t *testing.T) {
 	if err := nilLoggerNotifier.Notify(t.Context(), a); err != nil {
 		t.Fatalf("NewLogNotifier(nil).Notify unexpected error: %v", err)
 	}
+}
+
+type errRoundTripper struct {
+	err error
+}
+
+func (e errRoundTripper) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, e.err
+}
+
+func TestWebhookNotifier_RedactsCredentialBearingURLs(t *testing.T) {
+	t.Parallel()
+
+	t.Run("request construction failure redacts token", func(t *testing.T) {
+		t.Parallel()
+
+		rawURL := "https://hooks.example.com/services/DUMMY-BUILD-TOKEN-123\n"
+		wn := alert.NewWebhookNotifier(rawURL, nil)
+		err := wn.Notify(t.Context(), alert.Alert{Key: "k1", Title: "Fail"})
+		if err == nil {
+			t.Fatal("expected error for malformed webhook URL")
+		}
+		if !strings.Contains(err.Error(), "invalid control character") {
+			t.Fatalf("error %q missing expected diagnostic 'invalid control character'", err.Error())
+		}
+		if strings.Contains(err.Error(), "DUMMY-BUILD-TOKEN-123") {
+			t.Fatalf("error leaked webhook token: %q", err.Error())
+		}
+		if !strings.Contains(err.Error(), "[redacted-webhook-url]") {
+			t.Fatalf("error %q expected redacted placeholder", err.Error())
+		}
+	})
+
+	t.Run("delivery failure to closed local port redacts path and query tokens", func(t *testing.T) {
+		t.Parallel()
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("net.Listen: %v", err)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+
+		rawURL := "https://user:DUMMY-USERPASS@127.0.0.1:" + strings.Split(addr, ":")[1] + "/hooks/DUMMY-DELIV-TOKEN-456?token=DUMMY-QUERY-789"
+		wn := alert.NewWebhookNotifier(rawURL, &http.Client{Timeout: 2 * time.Second})
+		notifyErr := wn.Notify(t.Context(), alert.Alert{Key: "k2", Title: "Fail"})
+		if notifyErr == nil {
+			t.Fatal("expected error for closed webhook port")
+		}
+		var opErr *net.OpError
+		if !errors.As(notifyErr, &opErr) {
+			t.Fatalf("expected wrapped *net.OpError, got %T: %v", notifyErr, notifyErr)
+		}
+		if !strings.Contains(strings.ToLower(notifyErr.Error()), "connection refused") {
+			t.Fatalf("error %q missing connection refused diagnostic", notifyErr.Error())
+		}
+		for _, secret := range []string{"DUMMY-USERPASS", "DUMMY-DELIV-TOKEN-456", "DUMMY-QUERY-789"} {
+			if strings.Contains(notifyErr.Error(), secret) {
+				t.Fatalf("error leaked secret %q: %q", secret, notifyErr.Error())
+			}
+		}
+		if !strings.Contains(notifyErr.Error(), "https://"+addr) {
+			t.Fatalf("error %q should include sanitized scheme+host %q", notifyErr.Error(), "https://"+addr)
+		}
+	})
+
+	t.Run("preserves wrapped error chain and scrubs url occurrences from inner error", func(t *testing.T) {
+		t.Parallel()
+
+		rawURL := "https://hooks.example.com/services/DUMMY-WRAP-TOKEN-999?key=DUMMY-WRAP-KEY"
+		client := &http.Client{
+			Transport: errRoundTripper{
+				err: fmt.Errorf("upstream timeout calling %s: %w", rawURL, context.DeadlineExceeded),
+			},
+		}
+		wn := alert.NewWebhookNotifier(rawURL, client)
+		err := wn.Notify(t.Context(), alert.Alert{Key: "k3", Title: "Timeout"})
+		if err == nil {
+			t.Fatal("expected error")
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected error to wrap context.DeadlineExceeded, got %v", err)
+		}
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			t.Fatalf("sanitized error must not expose *url.Error directly: %v", urlErr)
+		}
+		for _, secret := range []string{"DUMMY-WRAP-TOKEN-999", "DUMMY-WRAP-KEY"} {
+			if strings.Contains(err.Error(), secret) {
+				t.Fatalf("error leaked secret %q: %q", secret, err.Error())
+			}
+		}
+		if !strings.Contains(err.Error(), "https://hooks.example.com") {
+			t.Fatalf("error %q should contain sanitized host", err.Error())
+		}
+	})
 }

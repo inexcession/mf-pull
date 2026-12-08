@@ -148,6 +148,9 @@ func runWithOptions(ctx context.Context, args []string, opts runOptions) int {
 		return exitRuntime
 	}
 	applyEnvDefaults(&cfg, setFlags)
+	if cfg.webhookURL != "" {
+		scrubber.Add(cfg.webhookURL)
+	}
 	if strings.TrimSpace(cfg.stateDir) == "" {
 		_, _ = fmt.Fprintln(opts.stderr, "invalid -state-dir: must not be empty")
 		return exitUsage

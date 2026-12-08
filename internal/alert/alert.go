@@ -10,6 +10,9 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -235,7 +238,7 @@ func (w *WebhookNotifier) Notify(ctx context.Context, a Alert) error {
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, w.url, bytes.NewReader(body))
 	if err != nil {
-		return fmt.Errorf("create webhook request: %w", err)
+		return sanitizeWebhookError("create webhook request", w.url, err)
 	}
 	req.Header.Set("Content-Type", "application/json")
 
@@ -246,7 +249,7 @@ func (w *WebhookNotifier) Notify(ctx context.Context, a Alert) error {
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("send webhook request: %w", err)
+		return sanitizeWebhookError("send webhook request", w.url, err)
 	}
 	defer func() {
 		_ = resp.Body.Close()
@@ -258,4 +261,73 @@ func (w *WebhookNotifier) Notify(ctx context.Context, a Alert) error {
 		return fmt.Errorf("%w: %d", ErrWebhookStatus, resp.StatusCode)
 	}
 	return nil
+}
+
+const redactedWebhookURL = "[redacted-webhook-url]"
+
+type sanitizedWebhookError struct {
+	msg string
+	err error
+}
+
+func (e *sanitizedWebhookError) Error() string {
+	return e.msg
+}
+
+func (e *sanitizedWebhookError) Unwrap() error {
+	return e.err
+}
+
+func sanitizeWebhookTarget(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return redactedWebhookURL
+	}
+	return u.Scheme + "://" + u.Host
+}
+
+func sanitizeWebhookError(action, rawURL string, err error) error {
+	if err == nil {
+		return nil
+	}
+	target := sanitizeWebhookTarget(rawURL)
+
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) && urlErr.Err != nil {
+		inner := urlErr.Err
+		safeInnerMsg := scrubWebhookURLs(inner.Error(), target, rawURL, urlErr.URL)
+		return &sanitizedWebhookError{
+			msg: fmt.Sprintf("%s (%s): %s", action, target, safeInnerMsg),
+			err: inner,
+		}
+	}
+
+	safeMsg := scrubWebhookURLs(err.Error(), target, rawURL)
+	return &sanitizedWebhookError{
+		msg: fmt.Sprintf("%s (%s): %s", action, target, safeMsg),
+		err: err,
+	}
+}
+
+func scrubWebhookURLs(msg, target string, candidates ...string) string {
+	var unique []string
+	for _, c := range candidates {
+		if c == "" || slices.Contains(unique, c) {
+			continue
+		}
+		unique = append(unique, c)
+	}
+	slices.SortFunc(unique, func(a, b string) int {
+		if len(a) != len(b) {
+			if len(a) > len(b) {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a, b)
+	})
+	for _, c := range unique {
+		msg = strings.ReplaceAll(msg, c, target)
+	}
+	return msg
 }

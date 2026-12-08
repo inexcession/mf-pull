@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -645,6 +646,114 @@ func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
 		)
 		if checkCode != exitRuntime {
 			t.Fatalf("check-login rejected creds exit code = %d, want %d", checkCode, exitRuntime)
+		}
+	})
+}
+
+func TestRefreshWebhookRedactsTokensFromFailureLogs(t *testing.T) {
+	fixedTime := time.Date(2026, 6, 1, 13, 30, 0, 0, time.UTC)
+	clk := clock.NewFixed(fixedTime)
+	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
+	if err != nil {
+		t.Fatalf("totp.Generate: %v", err)
+	}
+
+	writeCreds := func(t *testing.T) string {
+		t.Helper()
+		secretsDir := t.TempDir()
+		if writeErr := os.WriteFile(filepath.Join(secretsDir, "email"), []byte(testEmail), 0o600); writeErr != nil {
+			t.Fatalf("write email secret: %v", writeErr)
+		}
+		if writeErr := os.WriteFile(filepath.Join(secretsDir, "password"), []byte(testPassword), 0o600); writeErr != nil {
+			t.Fatalf("write password secret: %v", writeErr)
+		}
+		if writeErr := os.WriteFile(filepath.Join(secretsDir, "totp_seed"), []byte(testTOTPSeed), 0o600); writeErr != nil {
+			t.Fatalf("write totp_seed secret: %v", writeErr)
+		}
+		return secretsDir
+	}
+
+	t.Run("malformed webhook URL", func(t *testing.T) {
+		srv := newFakeMFServer(t, expectedTOTP, true)
+		stateDir := t.TempDir()
+		secretsDir := writeCreds(t)
+
+		const dummyToken = "DUMMY-CLI-BUILD-TOKEN-111"
+		var stdout, stderr bytes.Buffer
+		code := runWithOptions(
+			t.Context(),
+			[]string{
+				"refresh",
+				"-state-dir", stateDir,
+				"-secrets-dir", secretsDir,
+				"-base-url", srv.server.URL,
+				"-webhook-url", "https://hooks.example.com/services/" + dummyToken + "\n",
+			},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout,
+				stderr:     &stderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if code != exitRuntime {
+			t.Fatalf("exit code = %d, want %d", code, exitRuntime)
+		}
+		combined := stdout.String() + stderr.String()
+		if !strings.Contains(combined, "send alert failed") || !strings.Contains(combined, "invalid control character") {
+			t.Fatalf("expected alert failure diagnostic in output, got: %s", combined)
+		}
+		for _, secret := range []string{dummyToken, testPassword, testTOTPSeed} {
+			if strings.Contains(combined, secret) {
+				t.Fatalf("output leaked secret %q: %s", secret, combined)
+			}
+		}
+	})
+
+	t.Run("unreachable webhook URL", func(t *testing.T) {
+		srv := newFakeMFServer(t, expectedTOTP, true)
+		stateDir := t.TempDir()
+		secretsDir := writeCreds(t)
+
+		ln, listenErr := net.Listen("tcp", "127.0.0.1:0")
+		if listenErr != nil {
+			t.Fatalf("net.Listen: %v", listenErr)
+		}
+		addr := ln.Addr().String()
+		_ = ln.Close()
+
+		const dummyPathToken = "DUMMY-CLI-DELIV-TOKEN-222"
+		const dummyQueryToken = "DUMMY-CLI-QUERY-333"
+		var stdout, stderr bytes.Buffer
+		code := runWithOptions(
+			t.Context(),
+			[]string{
+				"refresh",
+				"-state-dir", stateDir,
+				"-secrets-dir", secretsDir,
+				"-base-url", srv.server.URL,
+				"-webhook-url", "https://" + addr + "/hooks/" + dummyPathToken + "?token=" + dummyQueryToken,
+			},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout,
+				stderr:     &stderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if code != exitRuntime {
+			t.Fatalf("exit code = %d, want %d", code, exitRuntime)
+		}
+		combined := stdout.String() + stderr.String()
+		if !strings.Contains(combined, "send alert failed") || !strings.Contains(strings.ToLower(combined), "connection refused") {
+			t.Fatalf("expected alert delivery failure diagnostic in output, got: %s", combined)
+		}
+		for _, secret := range []string{dummyPathToken, dummyQueryToken, testPassword, testTOTPSeed} {
+			if strings.Contains(combined, secret) {
+				t.Fatalf("output leaked secret %q: %s", secret, combined)
+			}
 		}
 	})
 }
