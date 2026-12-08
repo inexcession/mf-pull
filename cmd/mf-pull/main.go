@@ -257,8 +257,23 @@ func loadEnvConfig(ctx context.Context, envFile string, logger *slog.Logger, scr
 		)
 	}
 
-	if err := godotenv.Load(path); err != nil {
-		return fmt.Errorf("load env file %q: %w", path, err)
+	raw, readErr := os.ReadFile(path)
+	if readErr != nil {
+		return fmt.Errorf("read env file %q: %w", path, readErr)
+	}
+
+	envMap, parseErr := godotenv.UnmarshalBytes(raw)
+	if parseErr != nil {
+		return fmt.Errorf("parse env file %q: invalid syntax", path)
+	}
+
+	for k, v := range envMap {
+		if _, exists := os.LookupEnv(k); exists {
+			continue
+		}
+		if setErr := os.Setenv(k, v); setErr != nil {
+			return fmt.Errorf("apply env file %q key %q: %w", path, k, setErr)
+		}
 	}
 
 	for _, key := range []string{"MF_PASSWORD", "MF_TOTP_SEED"} {

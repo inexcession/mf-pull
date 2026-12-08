@@ -696,4 +696,34 @@ func TestEnvFileLoading(t *testing.T) {
 			t.Errorf("missing -env-file exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
 		}
 	})
+
+	t.Run("malformed env-file returns exit code 1 without leaking values", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		envPath := filepath.Join(t.TempDir(), "bad.env")
+		const dummySecret = "dummy-malformed-secret-98765"
+		content := "MF_EMAIL=" + testEmail + "\nINVALID KEY=" + dummySecret + "\nMF_PASSWORD=\"" + dummySecret + "\n"
+		if writeErr := os.WriteFile(envPath, []byte(content), 0o600); writeErr != nil {
+			t.Fatalf("write malformed env file: %v", writeErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run(
+			t.Context(),
+			[]string{"status", "-env-file", envPath},
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Errorf("malformed -env-file exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), envPath) ||
+			!strings.Contains(stderr.String(), "parse env file") ||
+			!strings.Contains(stderr.String(), "invalid syntax") {
+			t.Errorf("expected parse diagnostic with file path %q in stderr; got %s", envPath, stderr.String())
+		}
+		combined := stdout.String() + stderr.String()
+		if strings.Contains(combined, dummySecret) {
+			t.Errorf("output unexpectedly contained dummy secret %q", dummySecret)
+		}
+	})
 }
