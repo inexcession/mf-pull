@@ -876,6 +876,50 @@ func TestRequestBulkRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("explicit accepted false JSON rejected", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			status int
+			body   string
+		}{
+			{
+				name:   "202 accepted=false status=rejected",
+				status: http.StatusAccepted,
+				body:   `{"accepted":false,"status":"rejected"}`,
+			},
+			{
+				name:   "200 accepted=false status=queued",
+				status: http.StatusOK,
+				body:   `{"accepted":false,"status":"queued"}`,
+			},
+			{
+				name:   "202 accepted=false status=queued",
+				status: http.StatusAccepted,
+				body:   `{"accepted":false,"status":"queued"}`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(tc.status)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+				if err != nil {
+					t.Fatalf("New() error = %v", err)
+				}
+				_, err = c.RequestBulkRefresh(t.Context())
+				if !errors.Is(err, ErrUnacknowledgedRefresh) {
+					t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+				}
+			})
+		}
+	})
+
 	t.Run("bare HTTP 200 rejected", func(t *testing.T) {
 		cases := []struct {
 			name string

@@ -11,8 +11,16 @@ import (
 type refreshResponse struct {
 	Status           string `json:"status"`
 	AccountsUpdating bool   `json:"accounts_updating"`
-	Accepted         bool   `json:"accepted"`
+	Accepted         *bool  `json:"accepted"`
 }
+
+type refreshBodyVerdict int
+
+const (
+	refreshBodyUnknown refreshBodyVerdict = iota
+	refreshBodyAcknowledged
+	refreshBodyRejected
+)
 
 // RequestBulkRefresh sends a bulk account refresh request and strictly validates
 // that the server explicitly acknowledged the refresh.
@@ -46,8 +54,13 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 	}
 
 	if res.statusCode == http.StatusAccepted || res.statusCode == http.StatusOK {
-		if ack, ok := parseOKRefreshBody(res.body); ok {
+		ack, verdict := classifyJSONRefreshBody(res.body)
+		switch verdict {
+		case refreshBodyAcknowledged:
 			return ack, nil
+		case refreshBodyRejected:
+			return RefreshAck{}, ErrUnacknowledgedRefresh
+		case refreshBodyUnknown:
 		}
 	}
 
@@ -63,7 +76,7 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 	}
 
 	if res.statusCode == http.StatusAccepted {
-		return parseAcceptedRefreshBody(res.body), nil
+		return RefreshAck{Status: "accepted"}, nil
 	}
 
 	if res.statusCode == http.StatusOK {
@@ -75,47 +88,44 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 	)
 }
 
-func parseAcceptedRefreshBody(body string) RefreshAck {
-	trimmed := strings.TrimSpace(body)
-	if strings.HasPrefix(trimmed, "{") {
-		var parsed refreshResponse
-		if err := json.Unmarshal([]byte(trimmed), &parsed); err == nil {
-			status := strings.TrimSpace(parsed.Status)
-			if status == "" {
-				status = "accepted"
-			}
-			return RefreshAck{
-				Status:           status,
-				AccountsUpdating: parsed.AccountsUpdating,
-			}
-		}
-	}
-	return RefreshAck{Status: "accepted"}
-}
-
-func parseOKRefreshBody(body string) (RefreshAck, bool) {
+func classifyJSONRefreshBody(body string) (RefreshAck, refreshBodyVerdict) {
 	trimmed := strings.TrimSpace(body)
 	if !strings.HasPrefix(trimmed, "{") {
-		return RefreshAck{}, false
+		return RefreshAck{}, refreshBodyUnknown
 	}
 
 	var parsed refreshResponse
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return RefreshAck{}, false
+		return RefreshAck{}, refreshBodyUnknown
 	}
 
 	status := strings.TrimSpace(parsed.Status)
-	if !parsed.Accepted && !isAcceptedRefreshStatus(status) {
-		return RefreshAck{}, false
+	if parsed.Accepted != nil {
+		if !*parsed.Accepted {
+			return RefreshAck{}, refreshBodyRejected
+		}
+		if status != "" && !isAcceptedRefreshStatus(status) {
+			return RefreshAck{}, refreshBodyRejected
+		}
+		if status == "" {
+			status = "accepted"
+		}
+		return RefreshAck{
+			Status:           status,
+			AccountsUpdating: parsed.AccountsUpdating,
+		}, refreshBodyAcknowledged
 	}
 
-	if status == "" {
-		status = "accepted"
+	if isAcceptedRefreshStatus(status) {
+		return RefreshAck{
+			Status:           status,
+			AccountsUpdating: parsed.AccountsUpdating,
+		}, refreshBodyAcknowledged
 	}
-	return RefreshAck{
-		Status:           status,
-		AccountsUpdating: parsed.AccountsUpdating,
-	}, true
+	if status != "" {
+		return RefreshAck{}, refreshBodyRejected
+	}
+	return RefreshAck{}, refreshBodyUnknown
 }
 
 func isAcceptedRefreshStatus(status string) bool {
