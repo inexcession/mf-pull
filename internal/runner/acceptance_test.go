@@ -2135,3 +2135,182 @@ func TestAcceptance_VerifyRateLimit429DoesNotReauthOrRefresh(t *testing.T) {
 		t.Fatalf("unexpected refresh/POST requests: refreshes=%d posts=%d", refreshes, posts)
 	}
 }
+
+func TestAcceptance_TokyoMidnightCrossingDuringSignInAndRetry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CrossesMidnightDuringInitialSignIn", func(t *testing.T) {
+		t.Parallel()
+
+		// 2026-12-08 14:59:55 UTC == 2026-12-08 23:59:55 JST.
+		start := time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC)
+		h := newAcceptanceHarness(t, start)
+		h.srv.mu.Lock()
+		h.srv.onPasswordSubmit = func() {
+			h.clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+		}
+		h.srv.mu.Unlock()
+
+		r1 := h.newRunner(t, nil)
+		res1, err1 := r1.Run(t.Context())
+		if err1 != nil {
+			t.Fatalf("1st Run error = %v, want nil", err1)
+		}
+		if res1.TokyoDate != "2026-12-09" || res1.Outcome != OutcomeAcknowledged || !res1.Reauthenticated {
+			t.Fatalf("1st Run result = %+v, want OutcomeAcknowledged on 2026-12-09 with Reauthenticated=true", res1)
+		}
+
+		rec, err := h.store.LoadRefreshRecord()
+		if err != nil {
+			t.Fatalf("LoadRefreshRecord: %v", err)
+		}
+		if rec == nil || rec.TokyoDate != "2026-12-09" || rec.Status != state.StatusAcknowledged {
+			t.Fatalf("saved RefreshRecord = %+v, want acknowledged for 2026-12-09", rec)
+		}
+		if gotAttemptDate := clock.TokyoDate(rec.AttemptedAt); gotAttemptDate != rec.TokyoDate {
+			t.Fatalf("clock.TokyoDate(rec.AttemptedAt) = %q, want %q", gotAttemptDate, rec.TokyoDate)
+		}
+
+		h.srv.mu.Lock()
+		refreshesAfterR1 := h.srv.refreshCalls
+		refreshPostsAfterR1 := len(h.srv.refreshPostPaths)
+		h.srv.mu.Unlock()
+		if refreshesAfterR1 != 1 || refreshPostsAfterR1 != 1 {
+			t.Fatalf("after 1st Run: refreshes=%d refreshPosts=%d, want (1, 1)", refreshesAfterR1, refreshPostsAfterR1)
+		}
+
+		// Second invocation on 2026-12-09 skips with 1 refresh POST total.
+		h.clk.Advance(time.Minute)
+		r2 := h.newRunner(t, nil)
+		res2, err2 := r2.Run(t.Context())
+		if err2 != nil {
+			t.Fatalf("2nd Run error = %v, want nil", err2)
+		}
+		if res2.Outcome != OutcomeSkippedAlreadyAcknowledged || res2.TokyoDate != "2026-12-09" {
+			t.Fatalf("2nd Run result = %+v, want OutcomeSkippedAlreadyAcknowledged on 2026-12-09", res2)
+		}
+
+		h.srv.mu.Lock()
+		refreshesAfterR2 := h.srv.refreshCalls
+		refreshPostsAfterR2 := len(h.srv.refreshPostPaths)
+		h.srv.mu.Unlock()
+		if refreshesAfterR2 != 1 || refreshPostsAfterR2 != 1 {
+			t.Fatalf("after 2nd Run: refreshes=%d refreshPosts=%d, want (1, 1)", refreshesAfterR2, refreshPostsAfterR2)
+		}
+	})
+
+	t.Run("CrossesMidnightDuringRetryReauth", func(t *testing.T) {
+		t.Parallel()
+
+		start := time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC)
+		h := newAcceptanceHarness(t, start)
+		const initialCookie = "saved-cookie-midnight-retry"
+		h.srv.SetValidSession(initialCookie)
+		h.srv.mu.Lock()
+		h.srv.onVerifySuccess = func(cookieVal string) {
+			if cookieVal == initialCookie {
+				h.srv.ClearSessions()
+			}
+		}
+		h.srv.onPasswordSubmit = func() {
+			h.clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+		}
+		h.srv.mu.Unlock()
+		seedCookie(t, h, initialCookie)
+
+		r1 := h.newRunner(t, nil)
+		res1, err1 := r1.Run(t.Context())
+		if err1 != nil {
+			t.Fatalf("1st Run error = %v, want nil", err1)
+		}
+		if res1.TokyoDate != "2026-12-09" || res1.Outcome != OutcomeAcknowledged || !res1.Reauthenticated {
+			t.Fatalf("1st Run result = %+v, want OutcomeAcknowledged on 2026-12-09 with Reauthenticated=true", res1)
+		}
+
+		rec, err := h.store.LoadRefreshRecord()
+		if err != nil {
+			t.Fatalf("LoadRefreshRecord: %v", err)
+		}
+		if rec == nil || rec.TokyoDate != "2026-12-09" || rec.Status != state.StatusAcknowledged {
+			t.Fatalf("saved RefreshRecord = %+v, want acknowledged for 2026-12-09", rec)
+		}
+		if gotAttemptDate := clock.TokyoDate(rec.AttemptedAt); gotAttemptDate != rec.TokyoDate {
+			t.Fatalf("clock.TokyoDate(rec.AttemptedAt) = %q, want %q", gotAttemptDate, rec.TokyoDate)
+		}
+
+		h.srv.mu.Lock()
+		refreshesAfterR1 := h.srv.refreshCalls
+		refreshPostsAfterR1 := len(h.srv.refreshPostPaths)
+		h.srv.mu.Unlock()
+		if refreshesAfterR1 != 1 || refreshPostsAfterR1 != 2 {
+			t.Fatalf("after 1st Run: refreshes=%d refreshPosts=%d, want (1, 2)", refreshesAfterR1, refreshPostsAfterR1)
+		}
+
+		// Second invocation on 2026-12-09 skips with no additional refresh POSTs.
+		h.clk.Advance(time.Minute)
+		r2 := h.newRunner(t, nil)
+		res2, err2 := r2.Run(t.Context())
+		if err2 != nil {
+			t.Fatalf("2nd Run error = %v, want nil", err2)
+		}
+		if res2.Outcome != OutcomeSkippedAlreadyAcknowledged || res2.TokyoDate != "2026-12-09" {
+			t.Fatalf("2nd Run result = %+v, want OutcomeSkippedAlreadyAcknowledged on 2026-12-09", res2)
+		}
+
+		h.srv.mu.Lock()
+		refreshesAfterR2 := h.srv.refreshCalls
+		refreshPostsAfterR2 := len(h.srv.refreshPostPaths)
+		h.srv.mu.Unlock()
+		if refreshesAfterR2 != 1 || refreshPostsAfterR2 != 2 {
+			t.Fatalf("after 2nd Run: refreshes=%d refreshPosts=%d, want (1, 2)", refreshesAfterR2, refreshPostsAfterR2)
+		}
+	})
+
+	t.Run("CrossesMidnightDuringRetryReauthWhenNewDateAlreadyAcknowledged", func(t *testing.T) {
+		t.Parallel()
+
+		start := time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC)
+		h := newAcceptanceHarness(t, start)
+		ackAt := time.Date(2026, 12, 8, 15, 0, 1, 0, time.UTC)
+		if err := h.store.SaveRefreshRecord(state.RefreshRecord{
+			TokyoDate:      "2026-12-09",
+			Status:         state.StatusAcknowledged,
+			AttemptedAt:    ackAt.Add(-time.Second),
+			AcknowledgedAt: &ackAt,
+			AckSummary:     "pre-acknowledged-next-day",
+		}); err != nil {
+			t.Fatalf("seed refresh record: %v", err)
+		}
+
+		const initialCookie = "saved-cookie-midnight-retry-skip"
+		h.srv.SetValidSession(initialCookie)
+		h.srv.mu.Lock()
+		h.srv.onVerifySuccess = func(cookieVal string) {
+			if cookieVal == initialCookie {
+				h.srv.ClearSessions()
+			}
+		}
+		h.srv.onPasswordSubmit = func() {
+			h.clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+		}
+		h.srv.mu.Unlock()
+		seedCookie(t, h, initialCookie)
+
+		r := h.newRunner(t, nil)
+		res, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("Run error = %v, want nil", err)
+		}
+		if res.TokyoDate != "2026-12-09" || res.Outcome != OutcomeSkippedAlreadyAcknowledged || !res.Reauthenticated {
+			t.Fatalf("Run result = %+v, want OutcomeSkippedAlreadyAcknowledged on 2026-12-09 with Reauthenticated=true", res)
+		}
+
+		h.srv.mu.Lock()
+		refreshes := h.srv.refreshCalls
+		refreshPosts := len(h.srv.refreshPostPaths)
+		h.srv.mu.Unlock()
+		if refreshes != 0 || refreshPosts != 1 {
+			t.Fatalf("refreshes=%d refreshPosts=%d, want (0, 1) — 0 retry POSTs after crossing midnight into acknowledged date", refreshes, refreshPosts)
+		}
+	})
+}

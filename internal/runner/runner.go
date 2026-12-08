@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"time"
 
 	"mf-pull/internal/alert"
 	"mf-pull/internal/clock"
@@ -178,41 +179,8 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("load refresh record: %w", err)
 	}
 
-	if prevRec != nil && prevRec.TokyoDate == today {
-		switch prevRec.Status {
-		case state.StatusAcknowledged:
-			r.logger.InfoContext(
-				ctx,
-				"refresh already acknowledged for current Tokyo date",
-				slog.String("tokyo_date", today),
-				slog.String("ack_summary", prevRec.AckSummary),
-			)
-			return Result{
-				TokyoDate:  today,
-				Outcome:    OutcomeSkippedAlreadyAcknowledged,
-				AckSummary: prevRec.AckSummary,
-			}, nil
-		case state.StatusInFlight:
-			updated := *prevRec
-			updated.Status = state.StatusOutcomeUnknown
-			updated.LastErrorCategory = "process_interrupted"
-			if saveErr := r.store.SaveRefreshRecord(updated); saveErr != nil {
-				return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("promote in-flight record to outcome_unknown: %w", saveErr)
-			}
-			r.sendAlert(ctx, outcomeUnknownAlert(
-				today,
-				fmt.Sprintf("A previous refresh attempt started for %s but was interrupted before Money Forward acknowledged it.", today),
-			))
-			return Result{TokyoDate: today, Outcome: OutcomeBlockedUnknown}, ErrOutcomeUnknown
-		case state.StatusOutcomeUnknown:
-			r.sendAlert(ctx, outcomeUnknownAlert(
-				today,
-				fmt.Sprintf("A previous refresh attempt for %s ended with an unknown outcome and remains blocked.", today),
-			))
-			return Result{TokyoDate: today, Outcome: OutcomeBlockedUnknown}, ErrOutcomeUnknown
-		default:
-			return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("unexpected refresh status %q for %s", prevRec.Status, today)
-		}
+	if res, handled, checkErr := r.checkDailyRecord(ctx, today, prevRec); handled {
+		return res, checkErr
 	}
 
 	reauthed, err := r.ensureAuthenticated(ctx)
@@ -220,31 +188,21 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, err
 	}
 
-	attemptedAt := r.clock.Now()
-	if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
-		TokyoDate:   today,
-		Status:      state.StatusInFlight,
-		AttemptedAt: attemptedAt,
-	}); saveErr != nil {
-		r.sendAlert(ctx, stateSaveAlert("Could not persist in-flight refresh state before submitting refresh."))
-		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("save in-flight refresh record: %w", saveErr)
+	attempt, res, handled, err := r.prepareRefreshAttempt(ctx, reauthed)
+	if handled {
+		return res, err
 	}
 
 	ack, err := r.client.RequestBulkRefresh(ctx)
 	if errors.Is(err, mfclient.ErrSessionExpired) && !reauthed {
+		r.restoreRefreshRecord(ctx, attempt.prevRec)
 		if signInErr := r.signInAndSaveCookies(ctx); signInErr != nil {
-			r.restoreRefreshRecord(ctx, prevRec)
-			return Result{TokyoDate: today, Outcome: OutcomeFailed}, signInErr
+			return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed}, signInErr
 		}
 		reauthed = true
-		attemptedAt = r.clock.Now()
-		if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
-			TokyoDate:   today,
-			Status:      state.StatusInFlight,
-			AttemptedAt: attemptedAt,
-		}); saveErr != nil {
-			r.sendAlert(ctx, stateSaveAlert("Could not persist in-flight refresh state before retrying refresh."))
-			return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("save in-flight refresh record for retry: %w", saveErr)
+		attempt, res, handled, err = r.prepareRefreshAttempt(ctx, reauthed)
+		if handled {
+			return res, err
 		}
 		ack, err = r.client.RequestBulkRefresh(ctx)
 	}
@@ -252,15 +210,15 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 	if err == nil {
 		ackAt := r.clock.Now()
 		if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
-			TokyoDate:      today,
+			TokyoDate:      attempt.date,
 			Status:         state.StatusAcknowledged,
-			AttemptedAt:    attemptedAt,
+			AttemptedAt:    attempt.attemptedAt,
 			AcknowledgedAt: &ackAt,
 			AckSummary:     ack.Status,
 		}); saveErr != nil {
 			r.sendAlert(ctx, stateSaveAlert("Refresh was acknowledged by Money Forward, but persisting the acknowledged record failed."))
 			return Result{
-				TokyoDate:       today,
+				TokyoDate:       attempt.date,
 				Outcome:         OutcomeFailed,
 				Reauthenticated: reauthed,
 				AckSummary:      ack.Status,
@@ -269,7 +227,7 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 
 		if cookieErr := r.saveCookies(ctx); cookieErr != nil {
 			return Result{
-				TokyoDate:       today,
+				TokyoDate:       attempt.date,
 				Outcome:         OutcomeFailed,
 				Reauthenticated: reauthed,
 				AckSummary:      ack.Status,
@@ -281,7 +239,7 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		}
 
 		return Result{
-			TokyoDate:       today,
+			TokyoDate:       attempt.date,
 			Outcome:         OutcomeAcknowledged,
 			Reauthenticated: reauthed,
 			AckSummary:      ack.Status,
@@ -289,32 +247,117 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 	}
 
 	if errors.Is(err, mfclient.ErrSessionExpired) {
-		r.restoreRefreshRecord(ctx, prevRec)
+		r.restoreRefreshRecord(ctx, attempt.prevRec)
 		r.sendAlert(ctx, classifyAuthAlert(err))
-		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("request bulk refresh: %w", err)
+		return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("request bulk refresh: %w", err)
 	}
 
 	if errors.Is(err, mfclient.ErrInteractiveChallenge) {
-		r.restoreRefreshRecord(ctx, prevRec)
+		r.restoreRefreshRecord(ctx, attempt.prevRec)
 		r.sendAlert(ctx, classifyAuthAlert(err))
-		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("request bulk refresh: %w", err)
+		return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("request bulk refresh: %w", err)
 	}
 
-	category, detail := classifyRefreshUnknownError(today, err)
+	category, detail := classifyRefreshUnknownError(attempt.date, err)
 	if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
-		TokyoDate:         today,
+		TokyoDate:         attempt.date,
 		Status:            state.StatusOutcomeUnknown,
-		AttemptedAt:       attemptedAt,
+		AttemptedAt:       attempt.attemptedAt,
 		LastErrorCategory: category,
 	}); saveErr != nil {
 		r.logger.WarnContext(ctx, "save outcome_unknown refresh record failed", slog.Any("error", saveErr))
 	}
-	r.sendAlert(ctx, outcomeUnknownAlert(today, detail))
+	r.sendAlert(ctx, outcomeUnknownAlert(attempt.date, detail))
 	return Result{
-		TokyoDate:       today,
+		TokyoDate:       attempt.date,
 		Outcome:         OutcomeBlockedUnknown,
 		Reauthenticated: reauthed,
 	}, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+}
+
+type preparedAttempt struct {
+	date        string
+	attemptedAt time.Time
+	prevRec     *state.RefreshRecord
+}
+
+func (r *Runner) checkDailyRecord(ctx context.Context, date string, rec *state.RefreshRecord) (Result, bool, error) {
+	if rec == nil || rec.TokyoDate != date {
+		return Result{}, false, nil
+	}
+
+	switch rec.Status {
+	case state.StatusAcknowledged:
+		r.logger.InfoContext(
+			ctx,
+			"refresh already acknowledged for current Tokyo date",
+			slog.String("tokyo_date", date),
+			slog.String("ack_summary", rec.AckSummary),
+		)
+		return Result{
+			TokyoDate:  date,
+			Outcome:    OutcomeSkippedAlreadyAcknowledged,
+			AckSummary: rec.AckSummary,
+		}, true, nil
+	case state.StatusInFlight:
+		updated := *rec
+		updated.Status = state.StatusOutcomeUnknown
+		updated.LastErrorCategory = "process_interrupted"
+		if saveErr := r.store.SaveRefreshRecord(updated); saveErr != nil {
+			return Result{TokyoDate: date, Outcome: OutcomeFailed}, true, fmt.Errorf("promote in-flight record to outcome_unknown: %w", saveErr)
+		}
+		r.sendAlert(ctx, outcomeUnknownAlert(
+			date,
+			fmt.Sprintf("A previous refresh attempt started for %s but was interrupted before Money Forward acknowledged it.", date),
+		))
+		return Result{TokyoDate: date, Outcome: OutcomeBlockedUnknown}, true, ErrOutcomeUnknown
+	case state.StatusOutcomeUnknown:
+		r.sendAlert(ctx, outcomeUnknownAlert(
+			date,
+			fmt.Sprintf("A previous refresh attempt for %s ended with an unknown outcome and remains blocked.", date),
+		))
+		return Result{TokyoDate: date, Outcome: OutcomeBlockedUnknown}, true, ErrOutcomeUnknown
+	default:
+		return Result{TokyoDate: date, Outcome: OutcomeFailed}, true, fmt.Errorf("unexpected refresh status %q for %s", rec.Status, date)
+	}
+}
+
+func (r *Runner) prepareRefreshAttempt(ctx context.Context, reauthed bool) (preparedAttempt, Result, bool, error) {
+	attemptedAt := r.clock.Now()
+	attemptDate := clock.TokyoDate(attemptedAt)
+
+	curRec, err := r.store.LoadRefreshRecord()
+	if err != nil {
+		return preparedAttempt{}, Result{
+			TokyoDate:       attemptDate,
+			Outcome:         OutcomeFailed,
+			Reauthenticated: reauthed,
+		}, true, fmt.Errorf("load refresh record: %w", err)
+	}
+
+	if res, handled, checkErr := r.checkDailyRecord(ctx, attemptDate, curRec); handled {
+		res.Reauthenticated = reauthed
+		return preparedAttempt{}, res, true, checkErr
+	}
+
+	if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
+		TokyoDate:   attemptDate,
+		Status:      state.StatusInFlight,
+		AttemptedAt: attemptedAt,
+	}); saveErr != nil {
+		r.sendAlert(ctx, stateSaveAlert("Could not persist in-flight refresh state before submitting refresh."))
+		return preparedAttempt{}, Result{
+			TokyoDate:       attemptDate,
+			Outcome:         OutcomeFailed,
+			Reauthenticated: reauthed,
+		}, true, fmt.Errorf("save in-flight refresh record: %w", saveErr)
+	}
+
+	return preparedAttempt{
+		date:        attemptDate,
+		attemptedAt: attemptedAt,
+		prevRec:     curRec,
+	}, Result{}, false, nil
 }
 
 // CheckLogin verifies credentials by performing a full sign-in without

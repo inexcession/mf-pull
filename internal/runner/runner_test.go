@@ -34,6 +34,7 @@ type mockMFClient struct {
 	signInErrs       []error
 	refreshResults   []mockRefreshResult
 	cookies          []state.StoredCookie
+	onSignIn         func()
 	onRefresh        func()
 }
 
@@ -58,6 +59,9 @@ func (m *mockMFClient) SignIn(ctx context.Context, creds secrets.Store) error {
 		return errors.New("nil creds store")
 	}
 	m.calls = append(m.calls, "SignIn")
+	if m.onSignIn != nil {
+		m.onSignIn()
+	}
 	idx := m.signInCalls
 	m.signInCalls++
 	if idx < len(m.signInErrs) {
@@ -878,4 +882,189 @@ func TestCheckLoginSignsInSavesCookiesNeverRefreshesAndHandlesLockAndAlerts(t *t
 	if client.signInCalls != 2 {
 		t.Fatalf("SignIn calls = %d, want 2 (no call when locked)", client.signInCalls)
 	}
+}
+
+func TestRunCrossesTokyoMidnightDuringAuthAndRetry(t *testing.T) {
+	t.Parallel()
+
+	t.Run("crosses_midnight_during_initial_signin", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		// 2026-12-08 14:59:55 UTC == 2026-12-08 23:59:55 JST.
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC))
+		store := state.NewStore(dir)
+
+		var seenInFlightDates []string
+		client := &mockMFClient{
+			onSignIn: func() {
+				clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+			},
+			onRefresh: func() {
+				rec, err := store.LoadRefreshRecord()
+				if err != nil {
+					t.Errorf("LoadRefreshRecord during refresh: %v", err)
+					return
+				}
+				if rec != nil {
+					seenInFlightDates = append(seenInFlightDates, rec.TokyoDate)
+				}
+			},
+		}
+
+		r, _ := newTestRunner(t, dir, client, clk, nil, false)
+		res1, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("first Run unexpected error: %v", err)
+		}
+		if res1.TokyoDate != "2026-12-09" {
+			t.Fatalf("res1.TokyoDate = %q, want %q", res1.TokyoDate, "2026-12-09")
+		}
+		if res1.Outcome != runner.OutcomeAcknowledged {
+			t.Fatalf("res1.Outcome = %q, want %q", res1.Outcome, runner.OutcomeAcknowledged)
+		}
+		if !reflect.DeepEqual(seenInFlightDates, []string{"2026-12-09"}) {
+			t.Fatalf("seenInFlightDates = %v, want [2026-12-09]", seenInFlightDates)
+		}
+
+		rec, err := store.LoadRefreshRecord()
+		if err != nil {
+			t.Fatalf("LoadRefreshRecord: %v", err)
+		}
+		if rec == nil || rec.TokyoDate != "2026-12-09" || rec.Status != state.StatusAcknowledged {
+			t.Fatalf("unexpected saved record: %+v", rec)
+		}
+		if gotAttemptDate := clock.TokyoDate(rec.AttemptedAt); gotAttemptDate != rec.TokyoDate {
+			t.Fatalf("clock.TokyoDate(rec.AttemptedAt) = %q, want %q", gotAttemptDate, rec.TokyoDate)
+		}
+
+		// Second invocation on the new Tokyo date skips without calling RequestBulkRefresh again.
+		res2, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("second Run unexpected error: %v", err)
+		}
+		if res2.Outcome != runner.OutcomeSkippedAlreadyAcknowledged {
+			t.Fatalf("res2.Outcome = %q, want %q", res2.Outcome, runner.OutcomeSkippedAlreadyAcknowledged)
+		}
+		if res2.TokyoDate != "2026-12-09" {
+			t.Fatalf("res2.TokyoDate = %q, want %q", res2.TokyoDate, "2026-12-09")
+		}
+		if client.refreshCalls != 1 {
+			t.Fatalf("client.refreshCalls = %d, want 1", client.refreshCalls)
+		}
+	})
+
+	t.Run("crosses_midnight_during_retry_reauth", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC))
+		store := state.NewStore(dir)
+
+		var seenInFlightDates []string
+		client := &mockMFClient{
+			refreshResults: []mockRefreshResult{
+				{err: mfclient.ErrSessionExpired},
+				{ack: mfclient.RefreshAck{Status: "accepted", AccountsUpdating: true}},
+			},
+			onSignIn: func() {
+				clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+			},
+			onRefresh: func() {
+				rec, err := store.LoadRefreshRecord()
+				if err != nil {
+					t.Errorf("LoadRefreshRecord during refresh: %v", err)
+					return
+				}
+				if rec != nil {
+					seenInFlightDates = append(seenInFlightDates, rec.TokyoDate)
+				}
+			},
+		}
+
+		r, _ := newTestRunner(t, dir, client, clk, nil, true)
+		res1, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("first Run unexpected error: %v", err)
+		}
+		if res1.TokyoDate != "2026-12-09" || res1.Outcome != runner.OutcomeAcknowledged || !res1.Reauthenticated {
+			t.Fatalf("unexpected res1: %+v", res1)
+		}
+		if !reflect.DeepEqual(seenInFlightDates, []string{"2026-12-08", "2026-12-09"}) {
+			t.Fatalf("seenInFlightDates = %v, want [2026-12-08 2026-12-09]", seenInFlightDates)
+		}
+
+		rec, err := store.LoadRefreshRecord()
+		if err != nil {
+			t.Fatalf("LoadRefreshRecord: %v", err)
+		}
+		if rec == nil || rec.TokyoDate != "2026-12-09" || rec.Status != state.StatusAcknowledged {
+			t.Fatalf("unexpected saved record: %+v", rec)
+		}
+		if gotAttemptDate := clock.TokyoDate(rec.AttemptedAt); gotAttemptDate != rec.TokyoDate {
+			t.Fatalf("clock.TokyoDate(rec.AttemptedAt) = %q, want %q", gotAttemptDate, rec.TokyoDate)
+		}
+
+		res2, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("second Run unexpected error: %v", err)
+		}
+		if res2.Outcome != runner.OutcomeSkippedAlreadyAcknowledged {
+			t.Fatalf("res2.Outcome = %q, want %q", res2.Outcome, runner.OutcomeSkippedAlreadyAcknowledged)
+		}
+		if client.refreshCalls != 2 {
+			t.Fatalf("client.refreshCalls = %d, want 2 (1 expired + 1 retry)", client.refreshCalls)
+		}
+	})
+
+	t.Run("crosses_midnight_during_retry_reauth_new_date_already_acknowledged_skips_retry_post", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC))
+		store := state.NewStore(dir)
+		ackAt := time.Date(2026, 12, 8, 15, 0, 1, 0, time.UTC) // 2026-12-09 00:00:01 JST
+		if err := store.SaveRefreshRecord(state.RefreshRecord{
+			TokyoDate:      "2026-12-09",
+			Status:         state.StatusAcknowledged,
+			AttemptedAt:    ackAt.Add(-time.Second),
+			AcknowledgedAt: &ackAt,
+			AckSummary:     "already-done-for-new-day",
+		}); err != nil {
+			t.Fatalf("seed refresh record: %v", err)
+		}
+
+		client := &mockMFClient{
+			refreshResults: []mockRefreshResult{
+				{err: mfclient.ErrSessionExpired},
+			},
+			onSignIn: func() {
+				// Before SignIn runs, attempt 1's in_flight record must already be rolled back.
+				rec, err := store.LoadRefreshRecord()
+				if err != nil {
+					t.Errorf("LoadRefreshRecord during SignIn: %v", err)
+					return
+				}
+				if rec == nil || rec.TokyoDate != "2026-12-09" || rec.Status != state.StatusAcknowledged {
+					t.Errorf("expected restored 2026-12-09 acknowledged record during SignIn, got %+v", rec)
+				}
+				clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+			},
+		}
+
+		r, _ := newTestRunner(t, dir, client, clk, nil, true)
+		res, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("Run unexpected error: %v", err)
+		}
+		if res.TokyoDate != "2026-12-09" || res.Outcome != runner.OutcomeSkippedAlreadyAcknowledged || !res.Reauthenticated {
+			t.Fatalf("unexpected res: %+v", res)
+		}
+		if res.AckSummary != "already-done-for-new-day" {
+			t.Fatalf("AckSummary = %q, want %q", res.AckSummary, "already-done-for-new-day")
+		}
+		if client.refreshCalls != 1 {
+			t.Fatalf("client.refreshCalls = %d, want 1 (0 retry POSTs)", client.refreshCalls)
+		}
+	})
 }
