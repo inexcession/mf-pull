@@ -1185,6 +1185,59 @@ func TestCheckLoginResetsCookiesAndPreservesExistingOnFailure(t *testing.T) {
 	}
 }
 
+type triggerDeadlineContext struct {
+	parent context.Context
+	done   chan struct{}
+	once   sync.Once
+	mu     sync.Mutex
+	err    error
+}
+
+func newTriggerDeadlineContext(parent context.Context) (ctx context.Context, trigger, cleanup func()) {
+	c := &triggerDeadlineContext{
+		parent: parent,
+		done:   make(chan struct{}),
+	}
+	stop := context.AfterFunc(parent, func() {
+		c.complete(parent.Err())
+	})
+	trigger = func() {
+		c.complete(context.DeadlineExceeded)
+	}
+	cleanup = func() {
+		stop()
+		c.complete(context.Canceled)
+	}
+	return c, trigger, cleanup
+}
+
+func (c *triggerDeadlineContext) complete(err error) {
+	c.once.Do(func() {
+		c.mu.Lock()
+		c.err = err
+		c.mu.Unlock()
+		close(c.done)
+	})
+}
+
+func (c *triggerDeadlineContext) Deadline() (time.Time, bool) {
+	return c.parent.Deadline()
+}
+
+func (c *triggerDeadlineContext) Done() <-chan struct{} {
+	return c.done
+}
+
+func (c *triggerDeadlineContext) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.err
+}
+
+func (c *triggerDeadlineContext) Value(key any) any {
+	return c.parent.Value(key)
+}
+
 func TestRunRefreshTimeoutStillDeliversWebhookAlertAndBlocksSameDayRetry(t *testing.T) {
 	t.Parallel()
 
@@ -1193,7 +1246,11 @@ func TestRunRefreshTimeoutStillDeliversWebhookAlertAndBlocksSameDayRetry(t *test
 	today := clock.TokyoDate(clk.Now())
 	store := state.NewStore(dir)
 
-	var refreshCalls atomic.Int32
+	var (
+		refreshCalls    atomic.Int32
+		refreshOnce     sync.Once
+		refreshReceived = make(chan struct{})
+	)
 	mfMux := http.NewServeMux()
 	mfMux.HandleFunc("GET /accounts", func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -1201,6 +1258,9 @@ func TestRunRefreshTimeoutStillDeliversWebhookAlertAndBlocksSameDayRetry(t *test
 	})
 	mfMux.HandleFunc("POST /accounts/refresh_all", func(_ http.ResponseWriter, r *http.Request) {
 		refreshCalls.Add(1)
+		refreshOnce.Do(func() {
+			close(refreshReceived)
+		})
 		<-r.Context().Done()
 	})
 	mfSrv := httptest.NewTLSServer(mfMux)
@@ -1258,10 +1318,24 @@ func TestRunRefreshTimeoutStillDeliversWebhookAlertAndBlocksSameDayRetry(t *test
 		t.Fatalf("runner.New: %v", err)
 	}
 
-	runCtx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
-	defer cancel()
+	runCtx, triggerTimeout, cleanup := newTriggerDeadlineContext(t.Context())
+	defer cleanup()
+
+	runDone := make(chan struct{})
+	triggerDone := make(chan struct{})
+	go func() {
+		defer close(triggerDone)
+		select {
+		case <-refreshReceived:
+			triggerTimeout()
+		case <-runDone:
+		}
+	}()
 
 	res1, err1 := r.Run(runCtx)
+	close(runDone)
+	<-triggerDone
+	cleanup()
 	if !errors.Is(err1, runner.ErrOutcomeUnknown) {
 		t.Fatalf("Run error = %v, want ErrOutcomeUnknown", err1)
 	}
