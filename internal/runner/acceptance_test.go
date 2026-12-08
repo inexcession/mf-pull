@@ -140,6 +140,8 @@ const (
 	refreshGeneric200HTML
 	refreshHijackDrop
 	refreshEchoSecrets500
+	refreshRedirect307
+	refreshRedirect308
 )
 
 type fakeMFServer struct {
@@ -159,6 +161,7 @@ type fakeMFServer struct {
 	refreshBehavior       refreshBehavior
 	rejectedTOTPCode      string
 	onPasswordSubmit      func()
+	onVerifySuccess       func(cookieVal string)
 	refreshEntered        chan struct{}
 	refreshRelease        <-chan struct{}
 
@@ -169,11 +172,13 @@ type fakeMFServer struct {
 	lastIssuedCookie   string
 	lastSubmittedTOTP  string
 	totalRequests      int
+	postCalls          int
 	verifyCalls        int
 	signInGetCalls     int
 	passwordPostCalls  int
 	totpPostCalls      int
 	refreshCalls       int
+	refreshPostPaths   []string
 	seenRefreshCookies []string
 }
 
@@ -248,6 +253,12 @@ func (f *fakeMFServer) SetRefreshBehavior(b refreshBehavior) {
 func (f *fakeMFServer) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.totalRequests++
+	if r.Method == http.MethodPost {
+		f.postCalls++
+		if strings.HasPrefix(r.URL.Path, "/accounts") {
+			f.refreshPostPaths = append(f.refreshPostPaths, r.URL.Path)
+		}
+	}
 	f.mu.Unlock()
 
 	switch {
@@ -282,12 +293,17 @@ func (f *fakeMFServer) handleVerify(w http.ResponseWriter, r *http.Request) {
 	behavior := f.verifyBehavior
 	f.mu.Unlock()
 
-	if _, ok := f.hasValidCookie(r); ok {
+	if cookieVal, ok := f.hasValidCookie(r); ok {
 		f.mu.Lock()
 		f.seq++
 		csrf := fmt.Sprintf("csrf-accounts-%d", f.seq)
 		f.verifyCSRF = csrf
+		hook := f.onVerifySuccess
 		f.mu.Unlock()
+
+		if hook != nil {
+			hook(cookieVal)
+		}
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
@@ -550,6 +566,14 @@ func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, `{"status":"updating","accounts_updating":true}`)
+		return
+
+	case refreshRedirect307:
+		http.Redirect(w, r, "/accounts/refresh_all_v2", http.StatusTemporaryRedirect)
+		return
+
+	case refreshRedirect308:
+		http.Redirect(w, r, "/accounts/refresh_all_v2", http.StatusPermanentRedirect)
 		return
 
 	case refreshAccepted202:
@@ -1349,4 +1373,156 @@ func TestAcceptance_CredentialEchoRedactionAndInterruptedCookieWrite(t *testing.
 			}
 		}
 	})
+}
+
+func TestAcceptance_AmbiguousRefreshRedirects307And308BlockSameDayRerun(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		behavior refreshBehavior
+	}{
+		{name: "307TemporaryRedirect", behavior: refreshRedirect307},
+		{name: "308PermanentRedirect", behavior: refreshRedirect308},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+			h := newAcceptanceHarness(t, start)
+			const initialCookie = "saved-cookie-ambiguous-redirect"
+			h.srv.SetValidSession(initialCookie)
+			h.srv.SetRefreshBehavior(tc.behavior)
+			seedCookie(t, h, initialCookie)
+
+			r1 := h.newRunner(t, nil)
+			res1, err1 := r1.Run(t.Context())
+			if !errors.Is(err1, ErrOutcomeUnknown) {
+				t.Fatalf("1st Run error = %v, want %v", err1, ErrOutcomeUnknown)
+			}
+			if !errors.Is(err1, mfclient.ErrUnacknowledgedRefresh) {
+				t.Fatalf("1st Run error = %v, want wrapped %v", err1, mfclient.ErrUnacknowledgedRefresh)
+			}
+			if res1.Outcome != OutcomeBlockedUnknown {
+				t.Fatalf("1st Run Outcome = %q, want %q", res1.Outcome, OutcomeBlockedUnknown)
+			}
+
+			h.srv.mu.Lock()
+			postsAfterR1 := h.srv.postCalls
+			pathsAfterR1 := append([]string(nil), h.srv.refreshPostPaths...)
+			h.srv.mu.Unlock()
+			if postsAfterR1 != 1 {
+				t.Fatalf("postCalls after 1st Run = %d, want 1", postsAfterR1)
+			}
+			if len(pathsAfterR1) != 1 || pathsAfterR1[0] != "/accounts/refresh_all" {
+				t.Fatalf("refreshPostPaths after 1st Run = %v, want [/accounts/refresh_all]", pathsAfterR1)
+			}
+
+			rec, loadErr := h.store.LoadRefreshRecord()
+			if loadErr != nil {
+				t.Fatalf("LoadRefreshRecord: %v", loadErr)
+			}
+			if rec == nil || rec.Status != state.StatusOutcomeUnknown {
+				t.Fatalf("persisted record = %+v, want StatusOutcomeUnknown", rec)
+			}
+			if rec.LastErrorCategory != "unacknowledged_refresh" {
+				t.Fatalf("LastErrorCategory = %q, want %q", rec.LastErrorCategory, "unacknowledged_refresh")
+			}
+
+			// Same-day rerun stays blocked and sends 0 additional POSTs.
+			h.clk.Advance(time.Hour)
+			r2 := h.newRunner(t, nil)
+			res2, err2 := r2.Run(t.Context())
+			if !errors.Is(err2, ErrOutcomeUnknown) {
+				t.Fatalf("2nd Run error = %v, want %v", err2, ErrOutcomeUnknown)
+			}
+			if res2.Outcome != OutcomeBlockedUnknown {
+				t.Fatalf("2nd Run Outcome = %q, want %q", res2.Outcome, OutcomeBlockedUnknown)
+			}
+
+			h.srv.mu.Lock()
+			postsAfterR2 := h.srv.postCalls
+			pathsAfterR2 := append([]string(nil), h.srv.refreshPostPaths...)
+			h.srv.mu.Unlock()
+			if postsAfterR2 != 1 {
+				t.Fatalf("postCalls after 2nd Run = %d, want 1", postsAfterR2)
+			}
+			if len(pathsAfterR2) != 1 {
+				t.Fatalf("refreshPostPaths after 2nd Run = %v, want length 1", pathsAfterR2)
+			}
+		})
+	}
+}
+
+func TestAcceptance_RefreshSignInRedirectTriggersSingleReauthRetry(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := newAcceptanceHarness(t, start)
+	const initialCookie = "saved-cookie-expires-after-verify"
+	h.srv.SetValidSession(initialCookie)
+	h.srv.mu.Lock()
+	h.srv.onVerifySuccess = func(cookieVal string) {
+		if cookieVal == initialCookie {
+			h.srv.ClearSessions()
+		}
+	}
+	h.srv.mu.Unlock()
+	seedCookie(t, h, initialCookie)
+
+	r1 := h.newRunner(t, nil)
+	res1, err1 := r1.Run(t.Context())
+	if err1 != nil {
+		t.Fatalf("1st Run error = %v, want nil", err1)
+	}
+	if res1.Outcome != OutcomeAcknowledged || !res1.Reauthenticated {
+		t.Fatalf("1st Run result = %+v, want OutcomeAcknowledged with Reauthenticated=true", res1)
+	}
+
+	h.srv.mu.Lock()
+	verifies := h.srv.verifyCalls
+	signInGets := h.srv.signInGetCalls
+	pwPosts := h.srv.passwordPostCalls
+	totpPosts := h.srv.totpPostCalls
+	refreshes := h.srv.refreshCalls
+	postsAfterR1 := h.srv.postCalls
+	pathsAfterR1 := append([]string(nil), h.srv.refreshPostPaths...)
+	h.srv.mu.Unlock()
+
+	if verifies != 2 {
+		t.Fatalf("verifyCalls = %d, want 2", verifies)
+	}
+	if signInGets != 1 || pwPosts != 1 || totpPosts != 1 {
+		t.Fatalf("sign-in calls = (get=%d pw=%d totp=%d), want (1, 1, 1)", signInGets, pwPosts, totpPosts)
+	}
+	if refreshes != 1 {
+		t.Fatalf("successful refreshCalls = %d, want 1", refreshes)
+	}
+	if len(pathsAfterR1) != 2 || pathsAfterR1[0] != "/accounts/refresh_all" || pathsAfterR1[1] != "/accounts/refresh_all" {
+		t.Fatalf("refreshPostPaths = %v, want two POSTs to /accounts/refresh_all", pathsAfterR1)
+	}
+
+	// Same-day rerun skips with no additional POSTs.
+	h.clk.Advance(time.Hour)
+	r2 := h.newRunner(t, nil)
+	res2, err2 := r2.Run(t.Context())
+	if err2 != nil {
+		t.Fatalf("2nd Run error = %v, want nil", err2)
+	}
+	if res2.Outcome != OutcomeSkippedAlreadyAcknowledged {
+		t.Fatalf("2nd Run Outcome = %q, want %q", res2.Outcome, OutcomeSkippedAlreadyAcknowledged)
+	}
+
+	h.srv.mu.Lock()
+	postsAfterR2 := h.srv.postCalls
+	pathsAfterR2 := append([]string(nil), h.srv.refreshPostPaths...)
+	h.srv.mu.Unlock()
+	if postsAfterR2 != postsAfterR1 {
+		t.Fatalf("postCalls after 2nd Run = %d, want %d (no additional POSTs)", postsAfterR2, postsAfterR1)
+	}
+	if len(pathsAfterR2) != len(pathsAfterR1) {
+		t.Fatalf("refreshPostPaths after 2nd Run = %v, want length %d", pathsAfterR2, len(pathsAfterR1))
+	}
 }

@@ -26,15 +26,23 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 		headers["X-CSRF-Token"] = token
 	}
 
-	res, err := c.doAndRead(ctx, http.MethodPost, refreshURL, headers, nil)
+	res, err := c.doAndRead(withRefreshRequest(ctx), http.MethodPost, refreshURL, headers, nil)
 	if err != nil {
 		return RefreshAck{}, err
 	}
 
-	if isRedirectStatus(res.statusCode) ||
-		res.statusCode == http.StatusUnauthorized ||
+	if res.statusCode == http.StatusUnauthorized ||
 		res.statusCode == http.StatusForbidden {
 		return RefreshAck{}, ErrSessionExpired
+	}
+
+	if isRedirectStatus(res.statusCode) {
+		if c.isConfirmedSignInRedirect(res.location) {
+			return RefreshAck{}, ErrSessionExpired
+		}
+		return RefreshAck{}, c.scrubber.ScrubError(
+			fmt.Errorf("%w: unexpected redirect status %d", ErrUnacknowledgedRefresh, res.statusCode),
+		)
 	}
 
 	if isInteractiveChallenge(res.body) {

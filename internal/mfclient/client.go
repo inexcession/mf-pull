@@ -32,6 +32,8 @@ const (
 
 type ctxKeyInSignIn struct{}
 
+type ctxKeyInRefresh struct{}
+
 var errDisallowedOrigin = errors.New("destination outside configured origins")
 
 // Endpoints configures the URLs and paths used by Client.
@@ -161,6 +163,9 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 	if len(via) >= maxRedirects {
 		return fmt.Errorf("stopped after %d redirects", maxRedirects)
 	}
+	if inRefreshRequest(req.Context()) {
+		return http.ErrUseLastResponse
+	}
 	if inSignInFlow(req.Context()) {
 		if !c.isAllowedOrigin(req.URL) {
 			target := ""
@@ -181,8 +186,7 @@ func (c *Client) isSignInRedirect(u *url.URL) bool {
 	if u == nil {
 		return false
 	}
-	if !strings.EqualFold(c.idURL.Host, c.baseURL.Host) &&
-		strings.EqualFold(u.Host, c.idURL.Host) {
+	if !sameOrigin(c.idURL, c.baseURL) && sameOrigin(u, c.idURL) {
 		return true
 	}
 
@@ -194,9 +198,14 @@ func (c *Client) isSignInRedirect(u *url.URL) bool {
 	return strings.Contains(lowerPath, "/sign_in") || strings.Contains(lowerPath, "/login")
 }
 
+func (c *Client) isConfirmedSignInRedirect(u *url.URL) bool {
+	return u != nil && c.isAllowedOrigin(u) && c.isSignInRedirect(u)
+}
+
 type httpResult struct {
 	statusCode int
 	finalURL   *url.URL
+	location   *url.URL
 	body       string
 }
 
@@ -248,10 +257,15 @@ func (c *Client) doAndRead(
 	if resp.Request != nil {
 		finalURL = resp.Request.URL
 	}
+	var location *url.URL
+	if loc, locErr := resp.Location(); locErr == nil {
+		location = loc
+	}
 
 	return httpResult{
 		statusCode: resp.StatusCode,
 		finalURL:   finalURL,
+		location:   location,
 		body:       bodyStr,
 	}, nil
 }
@@ -262,6 +276,15 @@ func withSignInFlow(ctx context.Context) context.Context {
 
 func inSignInFlow(ctx context.Context) bool {
 	v, _ := ctx.Value(ctxKeyInSignIn{}).(bool)
+	return v
+}
+
+func withRefreshRequest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxKeyInRefresh{}, true)
+}
+
+func inRefreshRequest(ctx context.Context) bool {
+	v, _ := ctx.Value(ctxKeyInRefresh{}).(bool)
 	return v
 }
 

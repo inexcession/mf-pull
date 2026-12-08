@@ -656,8 +656,19 @@ func TestRequestBulkRefresh(t *testing.T) {
 	})
 
 	t.Run("302 expired session", func(t *testing.T) {
+		var postCount atomic.Int32
+		var signInCalls atomic.Int32
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Redirect(w, r, "/sign_in", http.StatusFound)
+			switch r.URL.Path {
+			case "/accounts/refresh_all":
+				if r.Method == http.MethodPost {
+					postCount.Add(1)
+				}
+				http.Redirect(w, r, "/sign_in", http.StatusFound)
+			default:
+				signInCalls.Add(1)
+				http.NotFound(w, r)
+			}
 		}))
 		defer srv.Close()
 
@@ -668,6 +679,162 @@ func TestRequestBulkRefresh(t *testing.T) {
 		_, err = c.RequestBulkRefresh(t.Context())
 		if !errors.Is(err, ErrSessionExpired) {
 			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+		if signInCalls.Load() != 0 {
+			t.Fatalf("redirect target calls = %d, want 0", signInCalls.Load())
+		}
+	})
+
+	t.Run("302 expired session to separate IDBaseURL", func(t *testing.T) {
+		var postCount atomic.Int32
+		var idCalls atomic.Int32
+
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			idCalls.Add(1)
+			http.NotFound(w, r)
+		}))
+		defer idSrv.Close()
+
+		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+				postCount.Add(1)
+			}
+			http.Redirect(w, r, idSrv.URL+"/sign_in", http.StatusFound)
+		}))
+		defer appSrv.Close()
+
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   appSrv.URL,
+				IDBaseURL: idSrv.URL,
+			},
+			HTTPClient: newTestTLSClient(appSrv, idSrv),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+		if idCalls.Load() != 0 {
+			t.Fatalf("ID server calls = %d, want 0", idCalls.Load())
+		}
+	})
+
+	t.Run("ambiguous 307 and 308 redirects", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			status   int
+			location string
+		}{
+			{
+				name:     "307 to /accounts/refresh_all_v2",
+				status:   http.StatusTemporaryRedirect,
+				location: "/accounts/refresh_all_v2",
+			},
+			{
+				name:     "308 to /accounts",
+				status:   http.StatusPermanentRedirect,
+				location: "/accounts",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var postCount atomic.Int32
+				var targetCalls atomic.Int32
+
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch r.URL.Path {
+					case "/accounts/refresh_all":
+						if r.Method == http.MethodPost {
+							postCount.Add(1)
+						}
+						http.Redirect(w, r, tc.location, tc.status)
+					default:
+						targetCalls.Add(1)
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				c, newErr := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+				if newErr != nil {
+					t.Fatalf("New() error = %v", newErr)
+				}
+				_, err := c.RequestBulkRefresh(t.Context())
+				if !errors.Is(err, ErrUnacknowledgedRefresh) {
+					t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+				}
+				if errors.Is(err, ErrSessionExpired) {
+					t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
+				}
+				if postCount.Load() != 1 {
+					t.Fatalf("POST count = %d, want 1", postCount.Load())
+				}
+				if targetCalls.Load() != 0 {
+					t.Fatalf("redirect target calls = %d, want 0", targetCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("redirect to sign_in on unconfigured origin", func(t *testing.T) {
+		var postCount atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				postCount.Add(1)
+			}
+			http.Redirect(w, r, "https://evil.example/sign_in", http.StatusFound)
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+	})
+
+	t.Run("redirect without Location header", func(t *testing.T) {
+		var postCount atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				postCount.Add(1)
+			}
+			w.WriteHeader(http.StatusFound)
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
 		}
 	})
 
