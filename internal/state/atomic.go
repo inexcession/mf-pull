@@ -23,6 +23,7 @@ const (
 // during AtomicWriteFile.
 type WriteHooks struct {
 	BeforeRename func(tmpPath, targetPath string) error
+	SyncDir      func(dir string) error
 }
 
 // EnsureDir creates dir with DirMode if needed and ensures it is a directory
@@ -85,16 +86,34 @@ func AtomicWriteFile(path string, data []byte, mode os.FileMode, hooks *WriteHoo
 		return fmt.Errorf("atomically replace %q: %w", path, err)
 	}
 
-	syncDirBestEffort(dir)
-	return nil
+	return syncDir(dir, hooks)
 }
 
-func syncDirBestEffort(dir string) {
-	d, err := os.Open(dir)
+type dirSyncer interface {
+	Sync() error
+	Close() error
+}
+
+func syncDir(dir string, hooks *WriteHooks) error {
+	if hooks != nil && hooks.SyncDir != nil {
+		if err := hooks.SyncDir(dir); err != nil {
+			return fmt.Errorf("sync parent directory %q: %w", dir, err)
+		}
+	}
+	return syncDirWithOpener(dir, func(p string) (dirSyncer, error) {
+		return os.Open(p)
+	})
+}
+
+func syncDirWithOpener(dir string, openDir func(string) (dirSyncer, error)) error {
+	d, err := openDir(dir)
 	if err != nil {
-		return
+		return fmt.Errorf("open parent directory %q for sync: %w", dir, err)
 	}
 	syncErr := d.Sync()
 	closeErr := d.Close()
-	_ = errors.Join(syncErr, closeErr)
+	if joinErr := errors.Join(syncErr, closeErr); joinErr != nil {
+		return fmt.Errorf("sync parent directory %q: %w", dir, joinErr)
+	}
+	return nil
 }

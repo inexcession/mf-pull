@@ -1377,3 +1377,98 @@ func TestRunCorruptAlertStateStillDeliversAlertAndLogsPersistenceError(t *testin
 		t.Fatalf("unexpected healed alert state: %+v", healed)
 	}
 }
+
+func TestRunInFlightSyncDirFailureBlocksAndRecoversSafely(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	today := clock.TokyoDate(clk.Now())
+	syncSentinel := errors.New("injected parent dir sync failure")
+
+	var injectSyncFail atomic.Bool
+	injectSyncFail.Store(true)
+
+	store := state.NewStoreWithHooks(dir, &state.WriteHooks{
+		SyncDir: func(string) error {
+			if injectSyncFail.Load() {
+				return syncSentinel
+			}
+			return nil
+		},
+	})
+
+	spy := &spyNotifier{}
+	// Use an in-memory alert store so alert-state saves are unaffected by the SyncDir fault on refresh-state.
+	alertStore := state.NewStore(t.TempDir())
+	notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: alertStore}, nil, clk.Now)
+	client := &mockMFClient{}
+
+	r, err := runner.New(runner.Config{
+		Store:           store,
+		Client:          client,
+		Creds:           mockCredsStore{},
+		Clock:           clk,
+		Notifier:        notifier,
+		HasSavedSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	res1, err1 := r.Run(t.Context())
+	if !errors.Is(err1, syncSentinel) {
+		t.Fatalf("Run error = %v, want errors.Is(_, %v)", err1, syncSentinel)
+	}
+	if res1.Outcome != runner.OutcomeFailed {
+		t.Fatalf("Outcome = %q, want %q", res1.Outcome, runner.OutcomeFailed)
+	}
+	if client.refreshCalls != 0 {
+		t.Fatalf("client.refreshCalls = %d, want 0", client.refreshCalls)
+	}
+	if len(spy.alerts) != 1 || spy.alerts[0].Key != "state_save_failed" {
+		t.Fatalf("expected state_save_failed alert, got %+v", spy.alerts)
+	}
+
+	rec, loadErr := store.LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord after SyncDir failure: %v", loadErr)
+	}
+	if rec == nil || rec.Status != state.StatusInFlight || rec.TokyoDate != today {
+		t.Fatalf("refresh-state.json = %+v, want valid StatusInFlight for %s", rec, today)
+	}
+
+	// Clearing the sync fault allows the next same-day Run to safely promote in_flight to outcome_unknown.
+	injectSyncFail.Store(false)
+	res2, err2 := r.Run(t.Context())
+	if !errors.Is(err2, runner.ErrOutcomeUnknown) {
+		t.Fatalf("recovery Run error = %v, want ErrOutcomeUnknown", err2)
+	}
+	if res2.Outcome != runner.OutcomeBlockedUnknown {
+		t.Fatalf("recovery Outcome = %q, want %q", res2.Outcome, runner.OutcomeBlockedUnknown)
+	}
+	if client.refreshCalls != 0 {
+		t.Fatalf("client.refreshCalls after recovery = %d, want 0", client.refreshCalls)
+	}
+
+	rec2, loadErr2 := store.LoadRefreshRecord()
+	if loadErr2 != nil {
+		t.Fatalf("LoadRefreshRecord after recovery: %v", loadErr2)
+	}
+	if rec2 == nil || rec2.Status != state.StatusOutcomeUnknown || rec2.LastErrorCategory != "process_interrupted" {
+		t.Fatalf("recovered record = %+v, want StatusOutcomeUnknown/process_interrupted", rec2)
+	}
+
+	// Advancing to the next Tokyo date succeeds with 1 POST.
+	clk.Advance(24 * time.Hour)
+	res3, err3 := r.Run(t.Context())
+	if err3 != nil {
+		t.Fatalf("next-day Run error: %v", err3)
+	}
+	if res3.Outcome != runner.OutcomeAcknowledged {
+		t.Fatalf("next-day Outcome = %q, want %q", res3.Outcome, runner.OutcomeAcknowledged)
+	}
+	if client.refreshCalls != 1 {
+		t.Fatalf("client.refreshCalls after next-day run = %d, want 1", client.refreshCalls)
+	}
+}

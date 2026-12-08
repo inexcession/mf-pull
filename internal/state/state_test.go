@@ -446,3 +446,106 @@ func TestRefreshRecordAndAlertStateRoundtrips(t *testing.T) {
 		t.Fatalf("LoadAlertState = %+v, want %+v", gotAlert, wantAlert)
 	}
 }
+
+type fakeDirSyncer struct {
+	syncErr  error
+	closeErr error
+	synced   bool
+	closed   bool
+}
+
+func (f *fakeDirSyncer) Sync() error {
+	f.synced = true
+	return f.syncErr
+}
+
+func (f *fakeDirSyncer) Close() error {
+	f.closed = true
+	return f.closeErr
+}
+
+func TestSyncDirWithOpenerSurfacesErrors(t *testing.T) {
+	t.Parallel()
+
+	openErr := errors.New("open dir failed")
+	err := syncDirWithOpener("/tmp/nonexistent", func(string) (dirSyncer, error) {
+		return nil, openErr
+	})
+	if !errors.Is(err, openErr) {
+		t.Fatalf("syncDirWithOpener open error = %v, want errors.Is(_, %v)", err, openErr)
+	}
+
+	syncErr := errors.New("sync dir failed")
+	closeErr := errors.New("close dir failed")
+	fake := &fakeDirSyncer{syncErr: syncErr, closeErr: closeErr}
+	err = syncDirWithOpener("/tmp/some-dir", func(string) (dirSyncer, error) {
+		return fake, nil
+	})
+	if !fake.synced {
+		t.Fatal("expected Sync() to be called")
+	}
+	if !fake.closed {
+		t.Fatal("expected Close() to be called even when Sync() fails")
+	}
+	if !errors.Is(err, syncErr) {
+		t.Fatalf("syncDirWithOpener sync error = %v, want errors.Is(_, %v)", err, syncErr)
+	}
+	if !errors.Is(err, closeErr) {
+		t.Fatalf("syncDirWithOpener close error = %v, want errors.Is(_, %v)", err, closeErr)
+	}
+}
+
+func TestSaveRefreshRecordSyncDirFailure(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "state")
+	sentinelErr := errors.New("simulated parent dir sync failure")
+	var hookedDir string
+
+	failingStore := NewStoreWithHooks(dir, &WriteHooks{
+		SyncDir: func(d string) error {
+			hookedDir = d
+			return sentinelErr
+		},
+	})
+
+	rec := RefreshRecord{
+		TokyoDate:   "2026-12-08",
+		Status:      StatusInFlight,
+		AttemptedAt: time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC),
+	}
+	err := failingStore.SaveRefreshRecord(rec)
+	if !errors.Is(err, sentinelErr) {
+		t.Fatalf("SaveRefreshRecord error = %v, want errors.Is(_, %v)", err, sentinelErr)
+	}
+	if hookedDir != dir {
+		t.Fatalf("SyncDir hook dir = %q, want %q", hookedDir, dir)
+	}
+
+	target := filepath.Join(dir, "refresh-state.json")
+	info, statErr := os.Stat(target)
+	if statErr != nil {
+		t.Fatalf("os.Stat(%q): %v", target, statErr)
+	}
+	if perm := info.Mode().Perm(); perm != FileMode {
+		t.Fatalf("target file perm = %04o, want %04o", perm, FileMode)
+	}
+
+	entries, readDirErr := os.ReadDir(dir)
+	if readDirErr != nil {
+		t.Fatalf("os.ReadDir(%q): %v", dir, readDirErr)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp-") {
+			t.Fatalf("leftover temp file found: %s", entry.Name())
+		}
+	}
+
+	loaded, loadErr := NewStore(dir).LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord after SyncDir failure: %v", loadErr)
+	}
+	if loaded == nil || !reflect.DeepEqual(*loaded, rec) {
+		t.Fatalf("LoadRefreshRecord = %+v, want %+v", loaded, rec)
+	}
+}
