@@ -727,3 +727,172 @@ func TestEnvFileLoading(t *testing.T) {
 		}
 	})
 }
+
+func TestStateLockSerialization(t *testing.T) {
+	fixedTime := time.Date(2026, 6, 3, 13, 30, 0, 0, time.UTC) // 2026-06-03 22:30 JST
+	clk := clock.NewFixed(fixedTime)
+	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
+	if err != nil {
+		t.Fatalf("totp.Generate: %v", err)
+	}
+
+	t.Run("locked state dir blocks import-session without modifying cookies.json", func(t *testing.T) {
+		stateDir := t.TempDir()
+		origCookies := []state.StoredCookie{
+			{Name: "mf_session", Value: "existing-cookie-keep-me", Path: "/", Domain: "moneyforward.com"},
+		}
+		store := state.NewStore(stateDir)
+		if saveErr := store.Cookies().Save(origCookies); saveErr != nil {
+			t.Fatalf("Cookies().Save: %v", saveErr)
+		}
+
+		lock, lockErr := state.TryAcquireLock(stateDir)
+		if lockErr != nil {
+			t.Fatalf("TryAcquireLock: %v", lockErr)
+		}
+		defer func() {
+			_ = lock.Release()
+		}()
+
+		newCookiesJSON := `[{"name":"mf_session","value":"overwrite-attempt","path":"/","domain":"moneyforward.com"}]`
+		var stdout, stderr bytes.Buffer
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir},
+			strings.NewReader(newCookiesJSON),
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Fatalf("import-session while locked exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+
+		loaded, loadErr := store.Cookies().Load()
+		if loadErr != nil {
+			t.Fatalf("Cookies().Load: %v", loadErr)
+		}
+		if !slices.Equal(loaded, origCookies) {
+			t.Fatalf("cookies.json modified while locked: got %+v, want %+v", loaded, origCookies)
+		}
+	})
+
+	t.Run("locked state dir skips refresh with exit 0 and fails check-login with exit 1", func(t *testing.T) {
+		stateDir := t.TempDir()
+		srv := newFakeMFServer(t, expectedTOTP, false)
+
+		t.Setenv("MF_EMAIL", testEmail)
+		t.Setenv("MF_PASSWORD", testPassword)
+		t.Setenv("MF_TOTP_SEED", testTOTPSeed)
+
+		lock, lockErr := state.TryAcquireLock(stateDir)
+		if lockErr != nil {
+			t.Fatalf("TryAcquireLock: %v", lockErr)
+		}
+		defer func() {
+			_ = lock.Release()
+		}()
+
+		var refreshStdout, refreshStderr bytes.Buffer
+		refreshCode := runWithOptions(
+			t.Context(),
+			[]string{"refresh", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &refreshStdout,
+				stderr:     &refreshStderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if refreshCode != exitSuccess {
+			t.Fatalf("refresh while locked exit code = %d, want %d; stderr=%s", refreshCode, exitSuccess, refreshStderr.String())
+		}
+		var out refreshOutput
+		if decErr := json.Unmarshal(refreshStdout.Bytes(), &out); decErr != nil {
+			t.Fatalf("decode refresh output: %v; output=%s", decErr, refreshStdout.String())
+		}
+		if out.Outcome != runner.OutcomeSkippedLocked {
+			t.Fatalf("refresh outcome while locked = %q, want %q", out.Outcome, runner.OutcomeSkippedLocked)
+		}
+
+		var checkStdout, checkStderr bytes.Buffer
+		checkCode := runWithOptions(
+			t.Context(),
+			[]string{"check-login", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &checkStdout,
+				stderr:     &checkStderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if checkCode != exitRuntime {
+			t.Fatalf("check-login while locked exit code = %d, want %d; stderr=%s", checkCode, exitRuntime, checkStderr.String())
+		}
+		if srv.signInCalls.Load() != 0 || srv.refreshCalls.Load() != 0 {
+			t.Fatalf("expected 0 server calls while locked, got signIn=%d refresh=%d", srv.signInCalls.Load(), srv.refreshCalls.Load())
+		}
+	})
+
+	t.Run("refresh loads cookies imported before it runs without nested lock errors", func(t *testing.T) {
+		stateDir := t.TempDir()
+		srv := newFakeMFServer(t, expectedTOTP, false)
+
+		cookiesJSON, marshalErr := json.Marshal([]state.StoredCookie{
+			{
+				Name:     "mf_session",
+				Value:    testCookie,
+				Path:     "/",
+				Domain:   "127.0.0.1",
+				Secure:   true,
+				HttpOnly: true,
+			},
+		})
+		if marshalErr != nil {
+			t.Fatalf("marshal cookies: %v", marshalErr)
+		}
+
+		var importStdout, importStderr bytes.Buffer
+		importCode := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir},
+			bytes.NewReader(cookiesJSON),
+			&importStdout,
+			&importStderr,
+		)
+		if importCode != exitSuccess {
+			t.Fatalf("import-session exit code = %d, want %d; stderr=%s", importCode, exitSuccess, importStderr.String())
+		}
+
+		var refreshStdout, refreshStderr bytes.Buffer
+		refreshCode := runWithOptions(
+			t.Context(),
+			[]string{"refresh", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &refreshStdout,
+				stderr:     &refreshStderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if refreshCode != exitSuccess {
+			t.Fatalf("refresh after import-session exit code = %d, want %d; stderr=%s", refreshCode, exitSuccess, refreshStderr.String())
+		}
+
+		var out refreshOutput
+		if decErr := json.Unmarshal(refreshStdout.Bytes(), &out); decErr != nil {
+			t.Fatalf("decode refresh output: %v; output=%s", decErr, refreshStdout.String())
+		}
+		if out.Outcome != runner.OutcomeAcknowledged {
+			t.Fatalf("outcome = %q, want %q", out.Outcome, runner.OutcomeAcknowledged)
+		}
+		if out.Reauthenticated {
+			t.Fatalf("reauthenticated = true, want false when imported cookies are valid")
+		}
+		if srv.signInCalls.Load() != 0 || srv.refreshCalls.Load() != 1 {
+			t.Fatalf("calls = (signIn=%d refresh=%d), want (0, 1)", srv.signInCalls.Load(), srv.refreshCalls.Load())
+		}
+	})
+}

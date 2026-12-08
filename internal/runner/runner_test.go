@@ -1068,3 +1068,55 @@ func TestRunCrossesTokyoMidnightDuringAuthAndRetry(t *testing.T) {
 		}
 	})
 }
+
+func TestRunClientFactoryLoadsCookiesUnderLock(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	store := state.NewStore(dir)
+
+	wantCookies := []state.StoredCookie{
+		{Name: "_mf_session", Value: "factory-loaded-cookie", Domain: "moneyforward.com", Path: "/"},
+	}
+	if err := store.Cookies().Save(wantCookies); err != nil {
+		t.Fatalf("Cookies().Save: %v", err)
+	}
+
+	var gotFactoryCookies []state.StoredCookie
+	var lockHeldInFactory bool
+	client := &mockMFClient{cookies: wantCookies}
+
+	r, err := runner.New(runner.Config{
+		Store: store,
+		ClientFactory: func(initialCookies []state.StoredCookie) (runner.MFClient, error) {
+			gotFactoryCookies = append([]state.StoredCookie(nil), initialCookies...)
+			if _, lockErr := state.TryAcquireLock(dir); errors.Is(lockErr, state.ErrLocked) {
+				lockHeldInFactory = true
+			}
+			return client, nil
+		},
+		Creds: mockCredsStore{},
+		Clock: clk,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	res, runErr := r.Run(t.Context())
+	if runErr != nil {
+		t.Fatalf("Run unexpected error: %v", runErr)
+	}
+	if res.Outcome != runner.OutcomeAcknowledged || res.Reauthenticated {
+		t.Fatalf("unexpected res: %+v", res)
+	}
+	if !lockHeldInFactory {
+		t.Fatal("expected state directory lock to be held when ClientFactory loaded cookies")
+	}
+	if !reflect.DeepEqual(gotFactoryCookies, wantCookies) {
+		t.Fatalf("factory received cookies = %+v, want %+v", gotFactoryCookies, wantCookies)
+	}
+	if !reflect.DeepEqual(client.calls, []string{"CheckSession", "RequestBulkRefresh"}) {
+		t.Fatalf("client calls = %v, want [CheckSession RequestBulkRefresh]", client.calls)
+	}
+}

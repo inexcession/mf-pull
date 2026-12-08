@@ -377,6 +377,17 @@ func runImportSession(ctx context.Context, cfg cliConfig, opts runOptions, logge
 		}
 	}
 
+	lock, err := state.TryAcquireLock(cfg.stateDir)
+	if err != nil {
+		logger.ErrorContext(ctx, "acquire state lock failed", slog.Any("error", scrubber.ScrubError(err)))
+		return exitRuntime
+	}
+	defer func() {
+		if relErr := lock.Release(); relErr != nil {
+			logger.WarnContext(ctx, "release lock failed", slog.Any("error", relErr))
+		}
+	}()
+
 	store := state.NewStore(cfg.stateDir)
 	if err := store.Cookies().Save(cookies); err != nil {
 		logger.ErrorContext(ctx, "save session cookies failed", slog.Any("error", scrubber.ScrubError(err)))
@@ -438,12 +449,6 @@ func buildRunner(cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *
 		creds = secrets.NewEnvStore("MF_")
 	}
 
-	initialCookies, err := store.Cookies().Load()
-	if err != nil {
-		return nil, fmt.Errorf("load cookies: %w", err)
-	}
-	hasSavedSession := len(initialCookies) > 0
-
 	ep := mfclient.DefaultEndpoints()
 	if cfg.baseURL != "" {
 		ep.BaseURL = cfg.baseURL
@@ -453,18 +458,6 @@ func buildRunner(cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *
 	}
 	if cfg.idBaseURL != "" {
 		ep.IDBaseURL = cfg.idBaseURL
-	}
-
-	client, err := mfclient.New(mfclient.Config{
-		Endpoints:      ep,
-		HTTPClient:     opts.httpClient,
-		Clock:          opts.clock,
-		Scrubber:       scrubber,
-		Logger:         logger,
-		InitialCookies: initialCookies,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("create mfclient: %w", err)
 	}
 
 	var innerNotifier alert.Notifier
@@ -481,13 +474,25 @@ func buildRunner(cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *
 	)
 
 	r, err := runner.New(runner.Config{
-		Store:           store,
-		Client:          client,
-		Creds:           creds,
-		Clock:           opts.clock,
-		Notifier:        notifier,
-		Logger:          logger,
-		HasSavedSession: hasSavedSession,
+		Store: store,
+		ClientFactory: func(initialCookies []state.StoredCookie) (runner.MFClient, error) {
+			client, clientErr := mfclient.New(mfclient.Config{
+				Endpoints:      ep,
+				HTTPClient:     opts.httpClient,
+				Clock:          opts.clock,
+				Scrubber:       scrubber,
+				Logger:         logger,
+				InitialCookies: initialCookies,
+			})
+			if clientErr != nil {
+				return nil, fmt.Errorf("create mfclient: %w", clientErr)
+			}
+			return client, nil
+		},
+		Creds:    creds,
+		Clock:    opts.clock,
+		Notifier: notifier,
+		Logger:   logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("create runner: %w", err)

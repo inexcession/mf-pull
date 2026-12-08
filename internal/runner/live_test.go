@@ -59,23 +59,6 @@ func newLiveRunnerWithClient(
 	scrubber := redact.NewScrubber()
 	logger := slog.New(redact.NewSlogHandler(slog.NewTextHandler(os.Stderr, nil), scrubber))
 
-	initialCookies, err := store.Cookies().Load()
-	if err != nil {
-		t.Fatalf("load cookies: %v", err)
-	}
-
-	client, err := mfclient.New(mfclient.Config{
-		Endpoints:      endpoints,
-		HTTPClient:     httpClient,
-		Clock:          clk,
-		Scrubber:       scrubber,
-		Logger:         logger,
-		InitialCookies: initialCookies,
-	})
-	if err != nil {
-		t.Fatalf("mfclient.New: %v", err)
-	}
-
 	notifier := alert.NewDedupNotifier(
 		alert.NewLogNotifier(logger),
 		&AlertStateAdapter{Store: store},
@@ -84,13 +67,21 @@ func newLiveRunnerWithClient(
 	)
 
 	r, err := New(Config{
-		Store:           store,
-		Client:          client,
-		Creds:           creds,
-		Clock:           clk,
-		Notifier:        notifier,
-		Logger:          logger,
-		HasSavedSession: len(initialCookies) > 0,
+		Store: store,
+		ClientFactory: func(initialCookies []state.StoredCookie) (MFClient, error) {
+			return mfclient.New(mfclient.Config{
+				Endpoints:      endpoints,
+				HTTPClient:     httpClient,
+				Clock:          clk,
+				Scrubber:       scrubber,
+				Logger:         logger,
+				InitialCookies: initialCookies,
+			})
+		},
+		Creds:    creds,
+		Clock:    clk,
+		Notifier: notifier,
+		Logger:   logger,
 	})
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)

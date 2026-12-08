@@ -100,6 +100,7 @@ func (a *AlertStateAdapter) SaveAlertState(st alert.State) error {
 type Config struct {
 	Store           *state.Store
 	Client          MFClient
+	ClientFactory   func(initialCookies []state.StoredCookie) (MFClient, error)
 	Creds           secrets.Store
 	Clock           clock.Clock
 	Notifier        *alert.DedupNotifier
@@ -112,6 +113,7 @@ type Config struct {
 type Runner struct {
 	store           *state.Store
 	client          MFClient
+	clientFactory   func(initialCookies []state.StoredCookie) (MFClient, error)
 	creds           secrets.Store
 	clock           clock.Clock
 	notifier        *alert.DedupNotifier
@@ -124,8 +126,8 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.Store == nil {
 		return nil, errors.New("runner config: store is required")
 	}
-	if cfg.Client == nil {
-		return nil, errors.New("runner config: client is required")
+	if cfg.Client == nil && cfg.ClientFactory == nil {
+		return nil, errors.New("runner config: client or client factory is required")
 	}
 	if cfg.Creds == nil {
 		return nil, errors.New("runner config: creds store is required")
@@ -148,6 +150,7 @@ func New(cfg Config) (*Runner, error) {
 	return &Runner{
 		store:           cfg.Store,
 		client:          cfg.Client,
+		clientFactory:   cfg.ClientFactory,
 		creds:           cfg.Creds,
 		clock:           cfg.Clock,
 		notifier:        cfg.Notifier,
@@ -183,7 +186,22 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		return res, checkErr
 	}
 
-	reauthed, err := r.ensureAuthenticated(ctx)
+	client := r.client
+	hasSavedSession := r.hasSavedSession
+	if r.clientFactory != nil {
+		cookies, loadErr := r.store.Cookies().Load()
+		if loadErr != nil {
+			return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("load cookies: %w", loadErr)
+		}
+		builtClient, buildErr := r.clientFactory(cookies)
+		if buildErr != nil {
+			return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("create client: %w", buildErr)
+		}
+		client = builtClient
+		hasSavedSession = len(cookies) > 0
+	}
+
+	reauthed, err := r.ensureAuthenticated(ctx, client, hasSavedSession)
 	if err != nil {
 		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, err
 	}
@@ -193,10 +211,10 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		return res, err
 	}
 
-	ack, err := r.client.RequestBulkRefresh(ctx)
+	ack, err := client.RequestBulkRefresh(ctx)
 	if errors.Is(err, mfclient.ErrSessionExpired) && !reauthed {
 		r.restoreRefreshRecord(ctx, attempt.prevRec)
-		if signInErr := r.signInAndSaveCookies(ctx); signInErr != nil {
+		if signInErr := r.signInAndSaveCookies(ctx, client); signInErr != nil {
 			return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed}, signInErr
 		}
 		reauthed = true
@@ -204,7 +222,7 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		if handled {
 			return res, err
 		}
-		ack, err = r.client.RequestBulkRefresh(ctx)
+		ack, err = client.RequestBulkRefresh(ctx)
 	}
 
 	if err == nil {
@@ -225,7 +243,7 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 			}, fmt.Errorf("save acknowledged refresh record: %w", saveErr)
 		}
 
-		if cookieErr := r.saveCookies(ctx); cookieErr != nil {
+		if cookieErr := r.saveCookies(ctx, client); cookieErr != nil {
 			return Result{
 				TokyoDate:       attempt.date,
 				Outcome:         OutcomeFailed,
@@ -377,7 +395,16 @@ func (r *Runner) CheckLogin(ctx context.Context) error {
 		}
 	}()
 
-	if signInErr := r.signInAndSaveCookies(ctx); signInErr != nil {
+	client := r.client
+	if r.clientFactory != nil {
+		builtClient, buildErr := r.clientFactory(nil)
+		if buildErr != nil {
+			return fmt.Errorf("create client: %w", buildErr)
+		}
+		client = builtClient
+	}
+
+	if signInErr := r.signInAndSaveCookies(ctx, client); signInErr != nil {
 		return signInErr
 	}
 
@@ -387,20 +414,20 @@ func (r *Runner) CheckLogin(ctx context.Context) error {
 	return nil
 }
 
-func (r *Runner) ensureAuthenticated(ctx context.Context) (bool, error) {
-	if !r.hasSavedSession {
-		if err := r.signInAndSaveCookies(ctx); err != nil {
+func (r *Runner) ensureAuthenticated(ctx context.Context, client MFClient, hasSavedSession bool) (bool, error) {
+	if !hasSavedSession {
+		if err := r.signInAndSaveCookies(ctx, client); err != nil {
 			return false, err
 		}
 		return true, nil
 	}
 
-	err := r.client.CheckSession(ctx)
+	err := client.CheckSession(ctx)
 	if err == nil {
 		return false, nil
 	}
 	if errors.Is(err, mfclient.ErrSessionExpired) {
-		if signInErr := r.signInAndSaveCookies(ctx); signInErr != nil {
+		if signInErr := r.signInAndSaveCookies(ctx, client); signInErr != nil {
 			return false, signInErr
 		}
 		return true, nil
@@ -410,16 +437,16 @@ func (r *Runner) ensureAuthenticated(ctx context.Context) (bool, error) {
 	return false, fmt.Errorf("check session: %w", err)
 }
 
-func (r *Runner) signInAndSaveCookies(ctx context.Context) error {
-	if err := r.client.SignIn(ctx, r.creds); err != nil {
+func (r *Runner) signInAndSaveCookies(ctx context.Context, client MFClient) error {
+	if err := client.SignIn(ctx, r.creds); err != nil {
 		r.sendAlert(ctx, classifyAuthAlert(err))
 		return fmt.Errorf("sign in: %w", err)
 	}
-	return r.saveCookies(ctx)
+	return r.saveCookies(ctx, client)
 }
 
-func (r *Runner) saveCookies(ctx context.Context) error {
-	if err := r.store.Cookies().Save(r.client.ExportCookies()); err != nil {
+func (r *Runner) saveCookies(ctx context.Context, client MFClient) error {
+	if err := r.store.Cookies().Save(client.ExportCookies()); err != nil {
 		r.sendAlert(ctx, stateSaveAlert("Authentication succeeded, but persisting session cookies failed."))
 		return fmt.Errorf("save cookies: %w", err)
 	}

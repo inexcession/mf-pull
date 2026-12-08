@@ -727,10 +727,6 @@ func (h *acceptanceHarness) newRunner(t *testing.T, store *state.Store) *Runner 
 	if store == nil {
 		store = h.store
 	}
-	cookies, err := store.Cookies().Load()
-	if err != nil {
-		t.Fatalf("Cookies().Load: %v", err)
-	}
 	baseURL := h.srv.URL() + strings.TrimRight(h.basePath, "/")
 	idBase := baseURL
 	if h.idBaseURL != "" {
@@ -740,29 +736,26 @@ func (h *acceptanceHarness) newRunner(t *testing.T, store *state.Store) *Runner 
 	if h.httpClient != nil {
 		httpClient = h.httpClient
 	}
-	client, err := mfclient.New(mfclient.Config{
-		Endpoints: mfclient.Endpoints{
-			BaseURL:   baseURL,
-			IDBaseURL: idBase,
-		},
-		HTTPClient:     httpClient,
-		Clock:          h.clk,
-		Scrubber:       h.scrubber,
-		Logger:         h.logger,
-		InitialCookies: cookies,
-	})
-	if err != nil {
-		t.Fatalf("mfclient.New: %v", err)
-	}
 
 	r, err := New(Config{
-		Store:           store,
-		Client:          client,
-		Creds:           h.creds,
-		Clock:           h.clk,
-		Notifier:        h.notifier,
-		Logger:          h.logger,
-		HasSavedSession: len(cookies) > 0,
+		Store: store,
+		ClientFactory: func(cookies []state.StoredCookie) (MFClient, error) {
+			return mfclient.New(mfclient.Config{
+				Endpoints: mfclient.Endpoints{
+					BaseURL:   baseURL,
+					IDBaseURL: idBase,
+				},
+				HTTPClient:     httpClient,
+				Clock:          h.clk,
+				Scrubber:       h.scrubber,
+				Logger:         h.logger,
+				InitialCookies: cookies,
+			})
+		},
+		Creds:    h.creds,
+		Clock:    h.clk,
+		Notifier: h.notifier,
+		Logger:   h.logger,
 	})
 	if err != nil {
 		t.Fatalf("runner.New: %v", err)
