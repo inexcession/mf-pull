@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -355,6 +356,99 @@ func TestImportSession(t *testing.T) {
 		)
 		if code != exitRuntime {
 			t.Fatalf("import-session empty cookie name exit code = %d, want %d", code, exitRuntime)
+		}
+	})
+
+	t.Run("oversized regular file returns exit code 1 without modifying cookies.json", func(t *testing.T) {
+		stateDir := t.TempDir()
+		origCookies := []state.StoredCookie{
+			{Name: "mf_session", Value: "keep-existing-cookie", Path: "/", Domain: "moneyforward.com"},
+		}
+		store := state.NewStore(stateDir)
+		if saveErr := store.Cookies().Save(origCookies); saveErr != nil {
+			t.Fatalf("Cookies().Save: %v", saveErr)
+		}
+
+		oversizedPath := filepath.Join(t.TempDir(), "oversized.json")
+		f, createErr := os.Create(oversizedPath)
+		if createErr != nil {
+			t.Fatalf("os.Create: %v", createErr)
+		}
+		if truncErr := f.Truncate(maxImportBytes + 1); truncErr != nil {
+			_ = f.Close()
+			t.Fatalf("Truncate: %v", truncErr)
+		}
+		_ = f.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir, "-file", oversizedPath},
+			strings.NewReader(""),
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Fatalf("import-session oversized file exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "exceeds maximum allowed size") {
+			t.Errorf("expected size-exceeded error in stderr, got: %s", stderr.String())
+		}
+
+		loaded, loadErr := store.Cookies().Load()
+		if loadErr != nil {
+			t.Fatalf("Cookies().Load: %v", loadErr)
+		}
+		if !slices.Equal(loaded, origCookies) {
+			t.Fatalf("cookies.json changed on oversized import: got %+v, want %+v", loaded, origCookies)
+		}
+	})
+
+	t.Run("named pipe with no writer rejects promptly without blocking", func(t *testing.T) {
+		stateDir := t.TempDir()
+		fifoPath := filepath.Join(t.TempDir(), "cookies.fifo")
+		if mkErr := syscall.Mkfifo(fifoPath, 0o600); mkErr != nil {
+			t.Fatalf("Mkfifo: %v", mkErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		start := time.Now()
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir, "-timeout", "250ms", "-file", fifoPath},
+			strings.NewReader(""),
+			&stdout,
+			&stderr,
+		)
+		elapsed := time.Since(start)
+		if code != exitRuntime {
+			t.Fatalf("import-session fifo exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("import-session fifo took %v, expected < 200ms without blocking", elapsed)
+		}
+		if _, statErr := os.Stat(filepath.Join(stateDir, "cookies.json")); !os.IsNotExist(statErr) {
+			t.Errorf("cookies.json should not be created when importing fifo")
+		}
+	})
+
+	t.Run("directory passed to -file returns exit code 1 promptly", func(t *testing.T) {
+		stateDir := t.TempDir()
+		dirPath := t.TempDir()
+
+		var stdout, stderr bytes.Buffer
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir, "-file", dirPath},
+			strings.NewReader(""),
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Fatalf("import-session directory exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+		if _, statErr := os.Stat(filepath.Join(stateDir, "cookies.json")); !os.IsNotExist(statErr) {
+			t.Errorf("cookies.json should not be created when importing directory")
 		}
 	})
 }

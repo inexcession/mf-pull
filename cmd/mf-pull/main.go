@@ -37,6 +37,8 @@ const (
 	maxImportBytes = 10 << 20 // 10 MiB
 )
 
+var errImportTooLarge = errors.New("session cookies input exceeds maximum allowed size")
+
 type runOptions struct {
 	stdin      io.Reader
 	stdout     io.Writer
@@ -343,25 +345,28 @@ func runImportSession(ctx context.Context, cfg cliConfig, opts runOptions, logge
 			logger.ErrorContext(ctx, "read session cookies from stdin failed", slog.Any("error", scrubber.ScrubError(err)))
 			return exitRuntime
 		}
-	} else {
-		data, err = os.ReadFile(cfg.importFile)
-		if err != nil {
-			logger.ErrorContext(ctx, "read session cookies file failed", slog.Any("error", scrubber.ScrubError(err)))
-			return exitRuntime
+		if int64(len(data)) > maxImportBytes {
+			err = errImportTooLarge
 		}
+	} else {
+		data, err = readImportFile(cfg.importFile, maxImportBytes)
 	}
 
-	if len(data) > maxImportBytes {
+	if errors.Is(err, errImportTooLarge) {
 		logger.ErrorContext(ctx, "session cookies input exceeds maximum allowed size")
+		return exitRuntime
+	}
+	if err != nil {
+		logger.ErrorContext(ctx, "read session cookies file failed", slog.Any("error", scrubber.ScrubError(err)))
 		return exitRuntime
 	}
 
 	var cookies []state.StoredCookie
-	if err := json.Unmarshal(data, &cookies); err != nil || cookies == nil {
-		if err == nil {
-			err = errors.New("cookies JSON must be an array")
+	if unmarshalErr := json.Unmarshal(data, &cookies); unmarshalErr != nil || cookies == nil {
+		if unmarshalErr == nil {
+			unmarshalErr = errors.New("cookies JSON must be an array")
 		}
-		logger.ErrorContext(ctx, "decode session cookies JSON failed", slog.Any("error", scrubber.ScrubError(err)))
+		logger.ErrorContext(ctx, "decode session cookies JSON failed", slog.Any("error", scrubber.ScrubError(unmarshalErr)))
 		return exitRuntime
 	}
 
@@ -403,6 +408,36 @@ func runImportSession(ctx context.Context, cfg cliConfig, opts runOptions, logge
 		return exitRuntime
 	}
 	return exitSuccess
+}
+
+func readImportFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("import file %q is not a regular file", path)
+	}
+	if info.Size() > maxBytes {
+		return nil, errImportTooLarge
+	}
+
+	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxBytes {
+		return nil, errImportTooLarge
+	}
+	return data, nil
 }
 
 func runStatus(ctx context.Context, cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *redact.Scrubber) int {
