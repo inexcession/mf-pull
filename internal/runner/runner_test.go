@@ -2,11 +2,16 @@ package runner_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1174,5 +1179,140 @@ func TestCheckLoginResetsCookiesAndPreservesExistingOnFailure(t *testing.T) {
 	}
 	if !reflect.DeepEqual(loaded, origCookies) {
 		t.Fatalf("cookies.json changed on failed CheckLogin: got %+v, want %+v", loaded, origCookies)
+	}
+}
+
+func TestRunRefreshTimeoutStillDeliversWebhookAlertAndBlocksSameDayRetry(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	today := clock.TokyoDate(clk.Now())
+	store := state.NewStore(dir)
+
+	var refreshCalls atomic.Int32
+	mfMux := http.NewServeMux()
+	mfMux.HandleFunc("GET /accounts", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><head><meta name="csrf-token" content="csrf-1"></head><body data-mf-authenticated="true"><div id="accounts_summary">OK</div></body></html>`))
+	})
+	mfMux.HandleFunc("POST /accounts/refresh_all", func(_ http.ResponseWriter, r *http.Request) {
+		refreshCalls.Add(1)
+		<-r.Context().Done()
+	})
+	mfSrv := httptest.NewTLSServer(mfMux)
+	defer mfSrv.Close()
+
+	var (
+		webhookMu     sync.Mutex
+		webhookAlerts []alert.Alert
+	)
+	webhookSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			t.Errorf("read webhook body: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		var a alert.Alert
+		if err := json.Unmarshal(body, &a); err != nil {
+			t.Errorf("decode webhook alert: %v", err)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		webhookMu.Lock()
+		webhookAlerts = append(webhookAlerts, a)
+		webhookMu.Unlock()
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer webhookSrv.Close()
+
+	client, err := mfclient.New(mfclient.Config{
+		Endpoints:  mfclient.Endpoints{BaseURL: mfSrv.URL},
+		HTTPClient: mfSrv.Client(),
+		Clock:      clk,
+	})
+	if err != nil {
+		t.Fatalf("mfclient.New: %v", err)
+	}
+
+	notifier := alert.NewDedupNotifier(
+		alert.NewWebhookNotifier(webhookSrv.URL, webhookSrv.Client()),
+		&runner.AlertStateAdapter{Store: store},
+		nil,
+		clk.Now,
+	)
+
+	r, err := runner.New(runner.Config{
+		Store:           store,
+		Client:          client,
+		Creds:           mockCredsStore{},
+		Clock:           clk,
+		Notifier:        notifier,
+		HasSavedSession: true,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	runCtx, cancel := context.WithTimeout(t.Context(), 150*time.Millisecond)
+	defer cancel()
+
+	res1, err1 := r.Run(runCtx)
+	if !errors.Is(err1, runner.ErrOutcomeUnknown) {
+		t.Fatalf("Run error = %v, want ErrOutcomeUnknown", err1)
+	}
+	if !errors.Is(err1, mfclient.ErrTransportInterrupted) {
+		t.Fatalf("Run error = %v, want mfclient.ErrTransportInterrupted", err1)
+	}
+	if !errors.Is(err1, context.DeadlineExceeded) {
+		t.Fatalf("Run error = %v, want context.DeadlineExceeded", err1)
+	}
+	if res1.Outcome != runner.OutcomeBlockedUnknown {
+		t.Fatalf("Outcome = %q, want %q", res1.Outcome, runner.OutcomeBlockedUnknown)
+	}
+
+	rec, loadErr := store.LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord: %v", loadErr)
+	}
+	if rec == nil || rec.Status != state.StatusOutcomeUnknown || rec.LastErrorCategory != "transport_interrupted" {
+		t.Fatalf("unexpected refresh-state.json record: %+v", rec)
+	}
+
+	webhookMu.Lock()
+	gotCount1 := len(webhookAlerts)
+	var gotKey1 string
+	if gotCount1 > 0 {
+		gotKey1 = webhookAlerts[0].Key
+	}
+	webhookMu.Unlock()
+	if gotCount1 != 1 {
+		t.Fatalf("webhook alert count = %d, want 1", gotCount1)
+	}
+	if gotKey1 != "outcome_unknown:"+today {
+		t.Fatalf("webhook alert key = %q, want %q", gotKey1, "outcome_unknown:"+today)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("refresh POST count = %d, want 1", refreshCalls.Load())
+	}
+
+	// Second same-day run remains blocked, deduplicates alert, and issues no further POST.
+	res2, err2 := r.Run(t.Context())
+	if !errors.Is(err2, runner.ErrOutcomeUnknown) {
+		t.Fatalf("second Run error = %v, want ErrOutcomeUnknown", err2)
+	}
+	if res2.Outcome != runner.OutcomeBlockedUnknown {
+		t.Fatalf("second Outcome = %q, want %q", res2.Outcome, runner.OutcomeBlockedUnknown)
+	}
+
+	webhookMu.Lock()
+	gotCount2 := len(webhookAlerts)
+	webhookMu.Unlock()
+	if gotCount2 != 1 {
+		t.Fatalf("webhook alert count after second run = %d, want 1 (deduplicated)", gotCount2)
+	}
+	if refreshCalls.Load() != 1 {
+		t.Fatalf("refresh POST count after second run = %d, want 1", refreshCalls.Load())
 	}
 }

@@ -96,6 +96,8 @@ func (a *AlertStateAdapter) SaveAlertState(st alert.State) error {
 	return nil
 }
 
+const defaultAlertDeliveryTimeout = 10 * time.Second
+
 // Config configures a Runner instance.
 type Config struct {
 	Store           *state.Store
@@ -106,6 +108,7 @@ type Config struct {
 	Notifier        *alert.DedupNotifier
 	Logger          *slog.Logger
 	HasSavedSession bool
+	AlertTimeout    time.Duration
 }
 
 // Runner coordinates locking, idempotent daily state transitions, session
@@ -119,6 +122,7 @@ type Runner struct {
 	notifier        *alert.DedupNotifier
 	logger          *slog.Logger
 	hasSavedSession bool
+	alertTimeout    time.Duration
 }
 
 // New validates cfg, applies defaults for optional fields, and constructs a Runner.
@@ -146,6 +150,10 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.New(slog.DiscardHandler)
 	}
+	alertTimeout := cfg.AlertTimeout
+	if alertTimeout <= 0 {
+		alertTimeout = defaultAlertDeliveryTimeout
+	}
 
 	return &Runner{
 		store:           cfg.Store,
@@ -156,6 +164,7 @@ func New(cfg Config) (*Runner, error) {
 		notifier:        cfg.Notifier,
 		logger:          cfg.Logger,
 		hasSavedSession: cfg.HasSavedSession,
+		alertTimeout:    alertTimeout,
 	}, nil
 }
 
@@ -476,8 +485,10 @@ func (r *Runner) sendAlert(ctx context.Context, a alert.Alert) {
 	if a.OccurredAt.IsZero() {
 		a.OccurredAt = r.clock.Now()
 	}
-	if _, err := r.notifier.Send(ctx, a); err != nil {
-		r.logger.WarnContext(ctx, "send alert failed", slog.String("key", a.Key), slog.Any("error", err))
+	alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.alertTimeout)
+	defer cancel()
+	if _, err := r.notifier.Send(alertCtx, a); err != nil {
+		r.logger.WarnContext(alertCtx, "send alert failed", slog.String("key", a.Key), slog.Any("error", err))
 	}
 }
 
