@@ -23,7 +23,14 @@ make build   # builds bin/mf-pull
 
 ## Configuration & Usage
 
-Credentials can be provided via environment variables (`MF_EMAIL`, `MF_PASSWORD`, `MF_TOTP_SEED`) or an owner-only secrets directory (`-secrets-dir` / `MF_SECRETS_DIR` containing `email`, `password`, `totp_seed` with mode `0600`).
+Credentials can be provided via:
+1. A `.env` file (auto-loaded from `./.env` when present, or explicitly via `-env-file` / `MF_ENV_FILE`):
+   ```sh
+   cp .env.example .env && chmod 600 .env
+   ```
+   Existing shell environment variables take precedence over `.env`.
+2. Direct environment variables (`MF_EMAIL`, `MF_PASSWORD`, `MF_TOTP_SEED`).
+3. An owner-only secrets directory (`-secrets-dir` / `MF_SECRETS_DIR` containing `email`, `password`, `totp_seed` with mode `0600`).
 
 ```sh
 # Phase 1: check browser-free sign-in without triggering a refresh

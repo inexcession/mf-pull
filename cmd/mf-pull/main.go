@@ -17,6 +17,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/joho/godotenv"
+
 	"mf-pull/internal/alert"
 	"mf-pull/internal/clock"
 	"mf-pull/internal/mfclient"
@@ -44,6 +46,7 @@ type runOptions struct {
 }
 
 type cliConfig struct {
+	envFile    string
 	stateDir   string
 	secretsDir string
 	baseURL    string
@@ -127,7 +130,7 @@ func runWithOptions(ctx context.Context, args []string, opts runOptions) int {
 		return exitUsage
 	}
 
-	cfg, code := parseFlags(subcmd, subArgs, opts.stderr)
+	cfg, setFlags, code := parseFlags(subcmd, subArgs, opts.stderr)
 	if code != exitSuccess {
 		return code
 	}
@@ -137,6 +140,16 @@ func runWithOptions(ctx context.Context, args []string, opts runOptions) int {
 		slog.NewJSONHandler(opts.stderr, &slog.HandlerOptions{Level: slog.LevelInfo}),
 		scrubber,
 	))
+
+	if err := loadEnvConfig(ctx, cfg.envFile, logger, scrubber); err != nil {
+		logger.ErrorContext(ctx, "load env file failed", slog.Any("error", scrubber.ScrubError(err)))
+		return exitRuntime
+	}
+	applyEnvDefaults(&cfg, setFlags)
+	if strings.TrimSpace(cfg.stateDir) == "" {
+		_, _ = fmt.Fprintln(opts.stderr, "invalid -state-dir: must not be empty")
+		return exitUsage
+	}
 
 	runCtx, cancel := context.WithTimeout(ctx, cfg.timeout)
 	defer cancel()
@@ -156,46 +169,104 @@ func runWithOptions(ctx context.Context, args []string, opts runOptions) int {
 	}
 }
 
-func parseFlags(subcmd string, args []string, stderr io.Writer) (cliConfig, int) {
+func parseFlags(subcmd string, args []string, stderr io.Writer) (cliConfig, map[string]bool, int) {
 	cfg := cliConfig{
-		stateDir:   envOrDefault("MF_STATE_DIR", "./state"),
-		secretsDir: os.Getenv("MF_SECRETS_DIR"),
-		baseURL:    os.Getenv("MF_BASE_URL"),
-		idBaseURL:  os.Getenv("MF_ID_BASE_URL"),
-		webhookURL: os.Getenv("MF_ALERT_WEBHOOK_URL"),
-		timeout:    defaultTimeout,
+		envFile: os.Getenv("MF_ENV_FILE"),
+		timeout: defaultTimeout,
 	}
 
 	fs := flag.NewFlagSet(subcmd, flag.ContinueOnError)
 	fs.SetOutput(stderr)
-	fs.StringVar(&cfg.stateDir, "state-dir", cfg.stateDir, "state directory path (env MF_STATE_DIR)")
-	fs.StringVar(&cfg.secretsDir, "secrets-dir", cfg.secretsDir, "secrets directory path (env MF_SECRETS_DIR)")
-	fs.StringVar(&cfg.baseURL, "base-url", cfg.baseURL, "Money Forward base URL override (env MF_BASE_URL)")
-	fs.StringVar(&cfg.idBaseURL, "id-base-url", cfg.idBaseURL, "Money Forward ID base URL override (env MF_ID_BASE_URL)")
-	fs.StringVar(&cfg.webhookURL, "webhook-url", cfg.webhookURL, "alert webhook URL (env MF_ALERT_WEBHOOK_URL)")
+	fs.StringVar(&cfg.envFile, "env-file", cfg.envFile, "path to .env file (env MF_ENV_FILE; defaults to ./.env if present)")
+	fs.StringVar(&cfg.stateDir, "state-dir", "", "state directory path (env MF_STATE_DIR)")
+	fs.StringVar(&cfg.secretsDir, "secrets-dir", "", "secrets directory path (env MF_SECRETS_DIR)")
+	fs.StringVar(&cfg.baseURL, "base-url", "", "Money Forward base URL override (env MF_BASE_URL)")
+	fs.StringVar(&cfg.idBaseURL, "id-base-url", "", "Money Forward ID base URL override (env MF_ID_BASE_URL)")
+	fs.StringVar(&cfg.webhookURL, "webhook-url", "", "alert webhook URL (env MF_ALERT_WEBHOOK_URL)")
 	fs.DurationVar(&cfg.timeout, "timeout", cfg.timeout, "command execution timeout")
 	if subcmd == "import-session" {
 		fs.StringVar(&cfg.importFile, "file", "", "JSON cookie file path (empty or '-' reads from stdin)")
 	}
 
 	if err := fs.Parse(args); err != nil {
-		return cliConfig{}, exitUsage
+		return cliConfig{}, nil, exitUsage
 	}
 	if fs.NArg() > 0 {
 		_, _ = fmt.Fprintf(stderr, "unexpected arguments for %s: %v\n", subcmd, fs.Args())
 		fs.Usage()
-		return cliConfig{}, exitUsage
-	}
-	if strings.TrimSpace(cfg.stateDir) == "" {
-		_, _ = fmt.Fprintln(stderr, "invalid -state-dir: must not be empty")
-		return cliConfig{}, exitUsage
+		return cliConfig{}, nil, exitUsage
 	}
 	if cfg.timeout <= 0 {
 		_, _ = fmt.Fprintln(stderr, "invalid -timeout: must be positive")
-		return cliConfig{}, exitUsage
+		return cliConfig{}, nil, exitUsage
 	}
 
-	return cfg, exitSuccess
+	setFlags := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		setFlags[f.Name] = true
+	})
+
+	return cfg, setFlags, exitSuccess
+}
+
+func applyEnvDefaults(cfg *cliConfig, setFlags map[string]bool) {
+	if !setFlags["state-dir"] {
+		cfg.stateDir = envOrDefault("MF_STATE_DIR", "./state")
+	}
+	if !setFlags["secrets-dir"] {
+		cfg.secretsDir = os.Getenv("MF_SECRETS_DIR")
+	}
+	if !setFlags["base-url"] {
+		cfg.baseURL = os.Getenv("MF_BASE_URL")
+	}
+	if !setFlags["id-base-url"] {
+		cfg.idBaseURL = os.Getenv("MF_ID_BASE_URL")
+	}
+	if !setFlags["webhook-url"] {
+		cfg.webhookURL = os.Getenv("MF_ALERT_WEBHOOK_URL")
+	}
+}
+
+func loadEnvConfig(ctx context.Context, envFile string, logger *slog.Logger, scrubber *redact.Scrubber) error {
+	path := strings.TrimSpace(envFile)
+	if path == "" {
+		info, err := os.Stat(".env")
+		if err != nil {
+			if os.IsNotExist(err) {
+				return nil
+			}
+			return fmt.Errorf("stat .env: %w", err)
+		}
+		if info.IsDir() {
+			return nil
+		}
+		path = ".env"
+	}
+
+	info, err := os.Stat(path)
+	if err != nil {
+		return fmt.Errorf("stat env file %q: %w", path, err)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("env file %q is a directory", path)
+	}
+	if perm := info.Mode().Perm(); (perm & 0o077) != 0 {
+		logger.WarnContext(ctx, "env file has group or world permissions; recommend chmod 600",
+			slog.String("path", path),
+			slog.String("mode", fmt.Sprintf("%04o", perm)),
+		)
+	}
+
+	if err := godotenv.Load(path); err != nil {
+		return fmt.Errorf("load env file %q: %w", path, err)
+	}
+
+	for _, key := range []string{"MF_PASSWORD", "MF_TOTP_SEED"} {
+		if val := os.Getenv(key); val != "" {
+			scrubber.Add(val)
+		}
+	}
+	return nil
 }
 
 func runRefresh(ctx context.Context, cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *redact.Scrubber) int {

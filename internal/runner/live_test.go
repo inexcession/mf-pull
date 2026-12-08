@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/joho/godotenv"
+
 	"mf-pull/internal/alert"
 	"mf-pull/internal/clock"
 	"mf-pull/internal/mfclient"
@@ -74,6 +76,7 @@ func newLiveRunner(t *testing.T) (*Runner, *state.Store) {
 }
 
 func TestLiveSignInFeasibility(t *testing.T) {
+	_ = godotenv.Load("../../.env", ".env")
 	if os.Getenv("MF_LIVE_TEST") != "1" {
 		t.Skip("set MF_LIVE_TEST=1 to run live Money Forward sign-in check")
 	}
@@ -91,6 +94,7 @@ func TestLiveSignInFeasibility(t *testing.T) {
 }
 
 func TestLiveBulkRefreshAndDuplicateSkip(t *testing.T) {
+	_ = godotenv.Load("../../.env", ".env")
 	if os.Getenv("MF_LIVE_TEST") != "1" || os.Getenv("MF_LIVE_REFRESH") != "1" {
 		t.Skip("set MF_LIVE_TEST=1 MF_LIVE_REFRESH=1 to run live bulk refresh check")
 	}

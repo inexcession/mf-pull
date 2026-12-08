@@ -580,3 +580,120 @@ func TestCLIUsageAndFlagErrors(t *testing.T) {
 		})
 	}
 }
+
+func unsetEnvForTest(t *testing.T, keys ...string) {
+	t.Helper()
+	for _, k := range keys {
+		t.Setenv(k, "")
+		if err := os.Unsetenv(k); err != nil {
+			t.Fatalf("Unsetenv(%s): %v", k, err)
+		}
+	}
+}
+
+func TestEnvFileLoading(t *testing.T) {
+	fixedTime := time.Date(2026, 6, 2, 13, 30, 0, 0, time.UTC)
+	clk := clock.NewFixed(fixedTime)
+	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
+	if err != nil {
+		t.Fatalf("totp.Generate: %v", err)
+	}
+
+	envKeys := []string{"MF_EMAIL", "MF_PASSWORD", "MF_TOTP_SEED", "MF_STATE_DIR", "MF_ENV_FILE"}
+
+	t.Run("explicit env-file loads credentials and state-dir", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		srv := newFakeMFServer(t, expectedTOTP, false)
+		stateDir := filepath.Join(t.TempDir(), "env-state")
+		envPath := filepath.Join(t.TempDir(), "mf.env")
+		content := strings.Join([]string{
+			"MF_EMAIL=" + testEmail,
+			"MF_PASSWORD=" + testPassword,
+			"MF_TOTP_SEED=" + testTOTPSeed,
+			"MF_STATE_DIR=" + stateDir,
+		}, "\n") + "\n"
+		if writeErr := os.WriteFile(envPath, []byte(content), 0o600); writeErr != nil {
+			t.Fatalf("write env file: %v", writeErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithOptions(
+			t.Context(),
+			[]string{"refresh", "-env-file", envPath, "-base-url", srv.server.URL},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout,
+				stderr:     &stderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if code != exitSuccess {
+			t.Fatalf("refresh with -env-file exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+		if srv.refreshCalls.Load() != 1 {
+			t.Errorf("refreshCalls = %d, want 1", srv.refreshCalls.Load())
+		}
+		if strings.Contains(stderr.String(), "recommend chmod 600") {
+			t.Errorf("unexpected permission warning for 0600 env file: %s", stderr.String())
+		}
+		for _, secret := range []string{testPassword, testTOTPSeed} {
+			if strings.Contains(stdout.String()+stderr.String(), secret) {
+				t.Errorf("output unexpectedly contained secret")
+			}
+		}
+	})
+
+	t.Run("default .env auto-loads without overriding existing env and warns on 0644", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		t.Setenv("MF_EMAIL", testEmail) // takes precedence over .env value
+
+		srv := newFakeMFServer(t, expectedTOTP, false)
+		stateDir := filepath.Join(workDir, "auto-state")
+		content := strings.Join([]string{
+			"MF_EMAIL=wrong-overridden@example.com",
+			"MF_PASSWORD=" + testPassword,
+			"MF_TOTP_SEED=" + testTOTPSeed,
+			"MF_STATE_DIR=" + stateDir,
+		}, "\n") + "\n"
+		if writeErr := os.WriteFile(filepath.Join(workDir, ".env"), []byte(content), 0o644); writeErr != nil {
+			t.Fatalf("write .env: %v", writeErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithOptions(
+			t.Context(),
+			[]string{"check-login", "-base-url", srv.server.URL},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout,
+				stderr:     &stderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if code != exitSuccess {
+			t.Fatalf("check-login with default .env exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "recommend chmod 600") {
+			t.Errorf("expected chmod 600 warning for 0644 .env; stderr=%s", stderr.String())
+		}
+	})
+
+	t.Run("missing explicit env-file returns exit code 1", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		var stdout, stderr bytes.Buffer
+		code := run(
+			t.Context(),
+			[]string{"status", "-env-file", filepath.Join(t.TempDir(), "missing.env")},
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Errorf("missing -env-file exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+	})
+}
