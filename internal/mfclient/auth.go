@@ -82,6 +82,9 @@ func (c *Client) SignIn(ctx context.Context, creds secrets.Store) error {
 	}
 
 	form1 := extractPasswordForm(res1.body)
+	if !form1.found {
+		return c.scrubber.ScrubError(errors.New("sign-in page does not contain a password form"))
+	}
 	postURL, err := resolveActionURL(res1.finalURL, c.idURL, form1.action, c.endpoints.PasswordSubmitPath)
 	if err != nil {
 		return c.scrubber.ScrubError(err)
@@ -153,6 +156,9 @@ func (c *Client) submitTOTP(
 	totpPage httpResult,
 ) error {
 	totpForm := extractTOTPForm(totpPage.body)
+	if !totpForm.found {
+		return c.scrubber.ScrubError(errors.New("totp page does not contain a verification form"))
+	}
 	totpPostURL, err := resolveActionURL(totpPage.finalURL, c.idURL, totpForm.action, c.endpoints.TOTPSubmitPath)
 	if err != nil {
 		return c.scrubber.ScrubError(err)

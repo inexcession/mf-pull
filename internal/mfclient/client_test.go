@@ -745,6 +745,122 @@ func TestSignIn_StageSpecificFormAndFieldSelection(t *testing.T) {
 	}
 }
 
+func TestSignIn_RejectsSearchOnlyStagePages(t *testing.T) {
+	t.Run("sign-in page with only search form does not read or submit credentials", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "GET search form",
+				body: `<html><body data-mf-page="sign_in"><form action="/search" method="get"><input type="text" name="q"></form></body></html>`,
+			},
+			{
+				name: "POST search form",
+				body: `<html><body data-mf-page="sign_in"><form action="/search" method="post"><input type="text" name="q"></form></body></html>`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				var searchHits atomic.Int32
+				var passwordHits atomic.Int32
+
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+						w.WriteHeader(http.StatusOK)
+						_, _ = w.Write([]byte(tc.body))
+					case r.URL.Path == "/search":
+						searchHits.Add(1)
+						http.NotFound(w, r)
+					case r.URL.Path == "/sign_in/password":
+						passwordHits.Add(1)
+						http.NotFound(w, r)
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+				if err != nil {
+					t.Fatalf("New() error = %v", err)
+				}
+
+				creds := &stubSecretStore{
+					email:    "alice@example.com",
+					password: "super-secret-password",
+					totpSeed: "JBSWY3DPEHPK3PXP",
+				}
+				signInErr := c.SignIn(t.Context(), creds)
+				if signInErr == nil {
+					t.Fatal("SignIn() succeeded, want error")
+				}
+				if searchHits.Load() != 0 {
+					t.Fatalf("/search hits = %d, want 0", searchHits.Load())
+				}
+				if passwordHits.Load() != 0 {
+					t.Fatalf("/sign_in/password hits = %d, want 0", passwordHits.Load())
+				}
+				if creds.emailCalls.Load() != 0 || creds.passCalls.Load() != 0 || creds.totpCalls.Load() != 0 {
+					t.Fatalf("credentials accessed: email=%d pass=%d totp=%d, want (0, 0, 0)",
+						creds.emailCalls.Load(), creds.passCalls.Load(), creds.totpCalls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("totp page with only search form does not read or submit TOTP", func(t *testing.T) {
+		var searchHits atomic.Int32
+		var totpHits atomic.Int32
+
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<form action="/sign_in/password" method="post"><input type="email" name="email"><input type="password" name="password"></form>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/password":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<html><body data-mf-page="totp"><form action="/search" method="get"><input type="text" name="q"></form></body></html>`))
+			case r.URL.Path == "/search":
+				searchHits.Add(1)
+				http.NotFound(w, r)
+			case r.URL.Path == "/sign_in/totp":
+				totpHits.Add(1)
+				http.NotFound(w, r)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		creds := &stubSecretStore{
+			email:    "alice@example.com",
+			password: "super-secret-password",
+			totpSeed: "JBSWY3DPEHPK3PXP",
+		}
+		signInErr := c.SignIn(t.Context(), creds)
+		if signInErr == nil {
+			t.Fatal("SignIn() succeeded, want error")
+		}
+		if searchHits.Load() != 0 {
+			t.Fatalf("/search hits = %d, want 0", searchHits.Load())
+		}
+		if totpHits.Load() != 0 {
+			t.Fatalf("/sign_in/totp hits = %d, want 0", totpHits.Load())
+		}
+		if creds.totpCalls.Load() != 0 {
+			t.Fatalf("totpCalls = %d, want 0", creds.totpCalls.Load())
+		}
+	})
+}
+
 func TestExtractForms_EdgeCases(t *testing.T) {
 	t.Run("autocomplete one-time-code preferred over earlier generic text", func(t *testing.T) {
 		body := `<form action="/verify" method="post">

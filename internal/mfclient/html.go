@@ -7,6 +7,7 @@ import (
 )
 
 type parsedForm struct {
+	found         bool
 	action        string
 	csrfToken     string
 	emailField    string
@@ -90,14 +91,32 @@ type formCandidate struct {
 }
 
 func extractPasswordForm(body string) parsedForm {
-	return extractBestForm(body, scorePasswordForm)
+	return extractBestForm(body, isQualifiedPasswordForm, scorePasswordForm)
 }
 
 func extractTOTPForm(body string) parsedForm {
-	return extractBestForm(body, scoreTOTPForm)
+	return extractBestForm(body, isQualifiedTOTPForm, scoreTOTPForm)
 }
 
-func extractBestForm(body string, scoreFn func(formCandidate) int) parsedForm {
+func isQualifiedPasswordForm(c formCandidate) bool {
+	if c.method == "get" || isSearchLikeAction(c.action) {
+		return false
+	}
+	return c.passwordField != ""
+}
+
+func isQualifiedTOTPForm(c formCandidate) bool {
+	if c.method == "get" || isSearchLikeAction(c.action) || c.passwordField != "" {
+		return false
+	}
+	return c.explicitOTPField != "" || (isTOTPLikeAction(c.action) && c.genericOTPField != "")
+}
+
+func extractBestForm(
+	body string,
+	qualifyFn func(formCandidate) bool,
+	scoreFn func(formCandidate) int,
+) parsedForm {
 	doc := parseHTML(body)
 	if doc == nil {
 		return parsedForm{}
@@ -105,24 +124,38 @@ func extractBestForm(body string, scoreFn func(formCandidate) int) parsedForm {
 
 	var best formCandidate
 	bestScore := 0
-	foundForm := false
+	found := false
+	sawAnyForm := false
 
 	for n := range doc.Descendants() {
 		if n.Type != html.ElementNode || n.Data != "form" {
 			continue
 		}
+		sawAnyForm = true
 		candidate := parseFormCandidate(n)
+		if !qualifyFn(candidate) {
+			continue
+		}
 		score := scoreFn(candidate)
-		if !foundForm || score > bestScore {
+		if !found || score > bestScore {
 			best = candidate
 			bestScore = score
-			foundForm = true
+			found = true
 		}
 	}
 
-	if !foundForm {
-		best = parseFormCandidate(doc)
+	if !sawAnyForm {
+		docCandidate := parseFormCandidate(doc)
+		if qualifyFn(docCandidate) {
+			best = docCandidate
+			found = true
+		}
 	}
+
+	if !found {
+		return parsedForm{}
+	}
+
 	if best.csrfToken == "" {
 		best.csrfToken = extractMetaCSRFTokenFromDoc(doc)
 	}
@@ -132,6 +165,7 @@ func extractBestForm(body string, scoreFn func(formCandidate) int) parsedForm {
 		otpField = best.genericOTPField
 	}
 	return parsedForm{
+		found:         true,
 		action:        best.action,
 		csrfToken:     best.csrfToken,
 		emailField:    best.emailField,
