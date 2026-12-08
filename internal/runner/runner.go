@@ -487,7 +487,17 @@ func (r *Runner) sendAlert(ctx context.Context, a alert.Alert) {
 	}
 	alertCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), r.alertTimeout)
 	defer cancel()
-	if _, err := r.notifier.Send(alertCtx, a); err != nil {
+	sent, err := r.notifier.Send(alertCtx, a)
+	if err != nil {
+		if sent {
+			r.logger.WarnContext(
+				alertCtx,
+				"alert delivered, but alert state persistence failed",
+				slog.String("key", a.Key),
+				slog.Any("error", err),
+			)
+			return
+		}
 		r.logger.WarnContext(alertCtx, "send alert failed", slog.String("key", a.Key), slog.Any("error", err))
 	}
 }

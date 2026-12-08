@@ -217,6 +217,78 @@ func TestDedupNotifier_FailedInnerDoesNotActivateState(t *testing.T) {
 	}
 }
 
+func TestDedupNotifier_UnreadableStateStillDeliversAlert(t *testing.T) {
+	t.Parallel()
+
+	fixed := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+
+	t.Run("load error delivers alert, surfaces loadErr, and heals state", func(t *testing.T) {
+		t.Parallel()
+
+		loadErr := errors.New("corrupt alert state")
+		store := &memStore{loadErr: loadErr}
+		inner := &spyNotifier{}
+		d := alert.NewDedupNotifier(inner, store, nil, func() time.Time { return fixed })
+
+		a := alert.Alert{Key: "auth_failed", Title: "Auth failed"}
+		sent, err := d.Send(t.Context(), a)
+		if !sent {
+			t.Fatal("Send got sent=false, want true")
+		}
+		if !errors.Is(err, loadErr) {
+			t.Fatalf("Send err = %v, want errors.Is(err, loadErr)", err)
+		}
+		if len(inner.alerts) != 1 || inner.alerts[0].Key != "auth_failed" {
+			t.Fatalf("inner alerts = %+v, want 1 alert with key auth_failed", inner.alerts)
+		}
+		if !store.state.Active || store.state.Key != "auth_failed" || store.saves != 1 {
+			t.Fatalf("expected healed active state saved once, got state=%+v saves=%d", store.state, store.saves)
+		}
+	})
+
+	t.Run("load and save errors both surface with sent=true", func(t *testing.T) {
+		t.Parallel()
+
+		loadErr := errors.New("corrupt alert state")
+		saveErr := errors.New("disk full")
+		store := &memStore{loadErr: loadErr, saveErr: saveErr}
+		inner := &spyNotifier{}
+		d := alert.NewDedupNotifier(inner, store, nil, func() time.Time { return fixed })
+
+		sent, err := d.Send(t.Context(), alert.Alert{Key: "k1", Title: "Fail"})
+		if !sent {
+			t.Fatal("Send got sent=false, want true")
+		}
+		if !errors.Is(err, loadErr) || !errors.Is(err, saveErr) {
+			t.Fatalf("Send err = %v, want both loadErr and saveErr", err)
+		}
+		if len(inner.alerts) != 1 {
+			t.Fatalf("inner alerts = %d, want 1", len(inner.alerts))
+		}
+	})
+
+	t.Run("load and notify errors both surface with sent=false", func(t *testing.T) {
+		t.Parallel()
+
+		loadErr := errors.New("corrupt alert state")
+		notifyErr := errors.New("webhook unreachable")
+		store := &memStore{loadErr: loadErr}
+		inner := &spyNotifier{err: notifyErr}
+		d := alert.NewDedupNotifier(inner, store, nil, func() time.Time { return fixed })
+
+		sent, err := d.Send(t.Context(), alert.Alert{Key: "k1", Title: "Fail"})
+		if sent {
+			t.Fatal("Send got sent=true, want false")
+		}
+		if !errors.Is(err, loadErr) || !errors.Is(err, notifyErr) {
+			t.Fatalf("Send err = %v, want both loadErr and notifyErr", err)
+		}
+		if store.saves != 0 {
+			t.Fatalf("expected 0 saves on notify failure, got %d", store.saves)
+		}
+	})
+}
+
 func TestDedupNotifier_ScrubberAppliedBeforeDeliveryAndDedup(t *testing.T) {
 	t.Parallel()
 
@@ -457,7 +529,8 @@ func TestWebhookNotifier_RedactsCredentialBearingURLs(t *testing.T) {
 	t.Run("delivery failure to closed local port redacts path and query tokens", func(t *testing.T) {
 		t.Parallel()
 
-		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		var lc net.ListenConfig
+		ln, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
 		if err != nil {
 			t.Fatalf("net.Listen: %v", err)
 		}

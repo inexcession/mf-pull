@@ -1,12 +1,15 @@
 package runner_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -1314,5 +1317,63 @@ func TestRunRefreshTimeoutStillDeliversWebhookAlertAndBlocksSameDayRetry(t *test
 	}
 	if refreshCalls.Load() != 1 {
 		t.Fatalf("refresh POST count after second run = %d, want 1", refreshCalls.Load())
+	}
+}
+
+func TestRunCorruptAlertStateStillDeliversAlertAndLogsPersistenceError(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	store := state.NewStore(dir)
+
+	if err := os.WriteFile(filepath.Join(dir, "alert-state.json"), []byte("{corrupt"), 0o600); err != nil {
+		t.Fatalf("write corrupt alert-state.json: %v", err)
+	}
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	spy := &spyNotifier{}
+	notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: store}, nil, clk.Now)
+	client := &mockMFClient{
+		signInErrs: []error{mfclient.ErrInvalidCredentials},
+	}
+
+	r, err := runner.New(runner.Config{
+		Store:           store,
+		Client:          client,
+		Creds:           mockCredsStore{},
+		Clock:           clk,
+		Notifier:        notifier,
+		Logger:          logger,
+		HasSavedSession: false,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+
+	res, runErr := r.Run(t.Context())
+	if !errors.Is(runErr, mfclient.ErrInvalidCredentials) {
+		t.Fatalf("Run error = %v, want ErrInvalidCredentials", runErr)
+	}
+	if res.Outcome != runner.OutcomeFailed {
+		t.Fatalf("Outcome = %q, want %q", res.Outcome, runner.OutcomeFailed)
+	}
+	if len(spy.alerts) != 1 || spy.alerts[0].Key != "auth_invalid_credentials" {
+		t.Fatalf("expected alert to be delivered despite corrupt state, got %+v", spy.alerts)
+	}
+
+	logs := logBuf.String()
+	if !strings.Contains(logs, "alert delivered, but alert state persistence failed") {
+		t.Fatalf("expected persistence warning in logs, got: %s", logs)
+	}
+
+	healed, loadErr := store.LoadAlertState()
+	if loadErr != nil {
+		t.Fatalf("expected alert-state.json to be healed after delivery, got LoadAlertState err: %v", loadErr)
+	}
+	if !healed.Active || healed.Key != "auth_invalid_credentials" {
+		t.Fatalf("unexpected healed alert state: %+v", healed)
 	}
 }

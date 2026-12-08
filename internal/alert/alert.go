@@ -106,15 +106,20 @@ func (d *DedupNotifier) Send(ctx context.Context, a Alert) (sent bool, err error
 		a.OccurredAt = d.currentTime()
 	}
 
-	var st State
+	var (
+		st      State
+		loadErr error
+	)
 	if d.store != nil {
-		st, err = d.store.LoadAlertState()
-		if err != nil {
-			return false, fmt.Errorf("load alert state: %w", err)
+		loaded, lErr := d.store.LoadAlertState()
+		if lErr != nil {
+			loadErr = fmt.Errorf("load alert state: %w", lErr)
+		} else {
+			st = loaded
 		}
 	}
 
-	if st.Active && st.Key == a.Key {
+	if loadErr == nil && st.Active && st.Key == a.Key {
 		st.SuppressedCount++
 		st.LastAlertAt = a.OccurredAt
 		if d.store != nil {
@@ -127,7 +132,7 @@ func (d *DedupNotifier) Send(ctx context.Context, a Alert) (sent bool, err error
 
 	if d.inner != nil {
 		if notifyErr := d.inner.Notify(ctx, a); notifyErr != nil {
-			return false, fmt.Errorf("notify alert: %w", notifyErr)
+			return false, errors.Join(loadErr, fmt.Errorf("notify alert: %w", notifyErr))
 		}
 	}
 
@@ -140,11 +145,11 @@ func (d *DedupNotifier) Send(ctx context.Context, a Alert) (sent bool, err error
 			SuppressedCount: 0,
 		}
 		if saveErr := d.store.SaveAlertState(next); saveErr != nil {
-			return true, fmt.Errorf("save alert state: %w", saveErr)
+			return true, errors.Join(loadErr, fmt.Errorf("save alert state: %w", saveErr))
 		}
 	}
 
-	return true, nil
+	return true, loadErr
 }
 
 // Reset clears the active alert state so future alerts with the previous key are delivered again.
