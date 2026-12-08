@@ -2,10 +2,12 @@ package runner
 
 import (
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/joho/godotenv"
 
@@ -17,13 +19,34 @@ import (
 	"mf-pull/internal/state"
 )
 
-func newLiveRunner(t *testing.T) (*Runner, *state.Store) {
+func resolveLiveStateDir(t *testing.T) string {
 	t.Helper()
 
-	stateDir := strings.TrimSpace(os.Getenv("MF_STATE_DIR"))
-	if stateDir == "" {
-		stateDir = t.TempDir()
+	if stateDir := strings.TrimSpace(os.Getenv("MF_STATE_DIR")); stateDir != "" {
+		return stateDir
 	}
+	return t.TempDir()
+}
+
+func newLiveRunner(t *testing.T, stateDir string) (*Runner, *state.Store) {
+	t.Helper()
+
+	return newLiveRunnerWithClient(t, stateDir, mfclient.DefaultEndpoints(), nil, clock.SystemClock{})
+}
+
+func newLiveRunnerWithClient(
+	t *testing.T,
+	stateDir string,
+	endpoints mfclient.Endpoints,
+	httpClient *http.Client,
+	clk clock.Clock,
+) (*Runner, *state.Store) {
+	t.Helper()
+
+	if clk == nil {
+		clk = clock.SystemClock{}
+	}
+
 	store := state.NewStore(stateDir)
 
 	var creds secrets.Store
@@ -42,8 +65,9 @@ func newLiveRunner(t *testing.T) (*Runner, *state.Store) {
 	}
 
 	client, err := mfclient.New(mfclient.Config{
-		Endpoints:      mfclient.DefaultEndpoints(),
-		Clock:          clock.SystemClock{},
+		Endpoints:      endpoints,
+		HTTPClient:     httpClient,
+		Clock:          clk,
 		Scrubber:       scrubber,
 		Logger:         logger,
 		InitialCookies: initialCookies,
@@ -52,7 +76,6 @@ func newLiveRunner(t *testing.T) (*Runner, *state.Store) {
 		t.Fatalf("mfclient.New: %v", err)
 	}
 
-	clk := clock.SystemClock{}
 	notifier := alert.NewDedupNotifier(
 		alert.NewLogNotifier(logger),
 		&AlertStateAdapter{Store: store},
@@ -110,7 +133,7 @@ func TestLiveSignInFeasibility(t *testing.T) {
 	}
 	loadLiveDotenv(t, "../../.env", ".env")
 
-	r, store := newLiveRunner(t)
+	r, store := newLiveRunner(t, resolveLiveStateDir(t))
 	if err := r.CheckLogin(t.Context()); err != nil {
 		t.Fatalf("CheckLogin failed: %v", err)
 	}
@@ -122,13 +145,17 @@ func TestLiveSignInFeasibility(t *testing.T) {
 	t.Logf("live CheckLogin succeeded: cookies_saved=%d", len(cookies))
 }
 
-func TestLiveBulkRefreshAndDuplicateSkip(t *testing.T) {
-	if !liveRefreshEnabled() {
-		t.Skip("set MF_LIVE_TEST=1 MF_LIVE_REFRESH=1 to run live bulk refresh check")
-	}
-	loadLiveDotenv(t, "../../.env", ".env")
+func runLiveBulkRefreshAndDuplicateSkip(
+	t *testing.T,
+	endpoints mfclient.Endpoints,
+	httpClient *http.Client,
+	clk clock.Clock,
+) (Result, Result, string) {
+	t.Helper()
 
-	r1, _ := newLiveRunner(t)
+	stateDir := resolveLiveStateDir(t)
+
+	r1, _ := newLiveRunnerWithClient(t, stateDir, endpoints, httpClient, clk)
 	res1, err := r1.Run(t.Context())
 	if err != nil {
 		t.Fatalf("first live Run failed: %v", err)
@@ -136,15 +163,8 @@ func TestLiveBulkRefreshAndDuplicateSkip(t *testing.T) {
 	if res1.Outcome != OutcomeAcknowledged {
 		t.Fatalf("first live Run Outcome = %q, want %q", res1.Outcome, OutcomeAcknowledged)
 	}
-	t.Logf(
-		"live Run 1 succeeded: tokyo_date=%s outcome=%s reauthenticated=%t ack_summary=%q",
-		res1.TokyoDate,
-		res1.Outcome,
-		res1.Reauthenticated,
-		res1.AckSummary,
-	)
 
-	r2, _ := newLiveRunner(t)
+	r2, _ := newLiveRunnerWithClient(t, stateDir, endpoints, httpClient, clk)
 	res2, err := r2.Run(t.Context())
 	if err != nil {
 		t.Fatalf("second live Run failed: %v", err)
@@ -152,6 +172,24 @@ func TestLiveBulkRefreshAndDuplicateSkip(t *testing.T) {
 	if res2.Outcome != OutcomeSkippedAlreadyAcknowledged {
 		t.Fatalf("second live Run Outcome = %q, want %q", res2.Outcome, OutcomeSkippedAlreadyAcknowledged)
 	}
+
+	return res1, res2, stateDir
+}
+
+func TestLiveBulkRefreshAndDuplicateSkip(t *testing.T) {
+	if !liveRefreshEnabled() {
+		t.Skip("set MF_LIVE_TEST=1 MF_LIVE_REFRESH=1 to run live bulk refresh check")
+	}
+	loadLiveDotenv(t, "../../.env", ".env")
+
+	res1, res2, _ := runLiveBulkRefreshAndDuplicateSkip(t, mfclient.DefaultEndpoints(), nil, clock.SystemClock{})
+	t.Logf(
+		"live Run 1 succeeded: tokyo_date=%s outcome=%s reauthenticated=%t ack_summary=%q",
+		res1.TokyoDate,
+		res1.Outcome,
+		res1.Reauthenticated,
+		res1.AckSummary,
+	)
 	t.Logf(
 		"live Run 2 skipped duplicate: tokyo_date=%s outcome=%s",
 		res2.TokyoDate,
@@ -279,6 +317,85 @@ func TestLiveOptInGateOffline(t *testing.T) {
 		}
 		if got := os.Getenv("MF_TOTP_SEED"); got != "JBSWY3DPEHPK3PXP" {
 			subT.Fatalf("MF_TOTP_SEED = %q, want %q", got, "JBSWY3DPEHPK3PXP")
+		}
+	})
+}
+
+func TestLiveBulkRefreshAndDuplicateSkip_OfflineFixture(t *testing.T) {
+	t.Run("MF_STATE_DIR unset shares one temp state dir across both runs", func(subT *testing.T) {
+		unsetLiveTestEnv(subT, "MF_STATE_DIR", "MF_SECRETS_DIR")
+		subT.Setenv("MF_EMAIL", testEmail)
+		subT.Setenv("MF_PASSWORD", testPassword)
+		subT.Setenv("MF_TOTP_SEED", testTOTPSeed)
+
+		clk := clock.NewFixed(time.Date(2026, 4, 15, 10, 0, 0, 0, clock.Tokyo()))
+		srv := newFakeMFServer(subT, clk)
+		endpoints := mfclient.Endpoints{
+			BaseURL:   srv.URL(),
+			IDBaseURL: srv.URL(),
+		}
+
+		res1, res2, usedDir := runLiveBulkRefreshAndDuplicateSkip(subT, endpoints, srv.HTTPClient(), clk)
+		if usedDir == "" {
+			subT.Fatal("usedDir = empty, want non-empty temp dir")
+		}
+		if res1.Outcome != OutcomeAcknowledged {
+			subT.Fatalf("res1.Outcome = %q, want %q", res1.Outcome, OutcomeAcknowledged)
+		}
+		if res2.Outcome != OutcomeSkippedAlreadyAcknowledged {
+			subT.Fatalf("res2.Outcome = %q, want %q", res2.Outcome, OutcomeSkippedAlreadyAcknowledged)
+		}
+
+		srv.mu.Lock()
+		refreshCalls := srv.refreshCalls
+		srv.mu.Unlock()
+		if refreshCalls != 1 {
+			subT.Fatalf("srv.refreshCalls = %d, want 1", refreshCalls)
+		}
+	})
+
+	t.Run("MF_STATE_DIR explicitly set persists acknowledged state across both runs", func(subT *testing.T) {
+		unsetLiveTestEnv(subT, "MF_SECRETS_DIR")
+		explicitDir := subT.TempDir()
+		subT.Setenv("MF_STATE_DIR", explicitDir)
+		subT.Setenv("MF_EMAIL", testEmail)
+		subT.Setenv("MF_PASSWORD", testPassword)
+		subT.Setenv("MF_TOTP_SEED", testTOTPSeed)
+
+		clk := clock.NewFixed(time.Date(2026, 4, 15, 10, 0, 0, 0, clock.Tokyo()))
+		srv := newFakeMFServer(subT, clk)
+		endpoints := mfclient.Endpoints{
+			BaseURL:   srv.URL(),
+			IDBaseURL: srv.URL(),
+		}
+
+		res1, res2, usedDir := runLiveBulkRefreshAndDuplicateSkip(subT, endpoints, srv.HTTPClient(), clk)
+		if usedDir != explicitDir {
+			subT.Fatalf("usedDir = %q, want %q", usedDir, explicitDir)
+		}
+		if res1.Outcome != OutcomeAcknowledged {
+			subT.Fatalf("res1.Outcome = %q, want %q", res1.Outcome, OutcomeAcknowledged)
+		}
+		if res2.Outcome != OutcomeSkippedAlreadyAcknowledged {
+			subT.Fatalf("res2.Outcome = %q, want %q", res2.Outcome, OutcomeSkippedAlreadyAcknowledged)
+		}
+
+		srv.mu.Lock()
+		refreshCalls := srv.refreshCalls
+		srv.mu.Unlock()
+		if refreshCalls != 1 {
+			subT.Fatalf("srv.refreshCalls = %d, want 1", refreshCalls)
+		}
+
+		rec, err := state.NewStore(explicitDir).LoadRefreshRecord()
+		if err != nil {
+			subT.Fatalf("LoadRefreshRecord: %v", err)
+		}
+		if rec == nil {
+			subT.Fatal("LoadRefreshRecord = nil, want non-nil record")
+		}
+		if rec.Status != state.StatusAcknowledged {
+			subT.Fatalf("rec.Status = %q, want %q", rec.Status, state.StatusAcknowledged)
 		}
 	})
 }
