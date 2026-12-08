@@ -222,7 +222,10 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 
 	ack, err := client.RequestBulkRefresh(ctx)
 	if errors.Is(err, mfclient.ErrSessionExpired) && !reauthed {
-		r.restoreRefreshRecord(ctx, attempt.prevRec)
+		if restoreErr := r.restoreRefreshRecord(ctx, attempt.prevRec); restoreErr != nil {
+			r.sendAlert(ctx, stateSaveAlert("Could not restore refresh state after an expired session response."))
+			return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed}, restoreErr
+		}
 		if signInErr := r.signInAndSaveCookies(ctx, client); signInErr != nil {
 			return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed}, signInErr
 		}
@@ -274,13 +277,19 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 	}
 
 	if errors.Is(err, mfclient.ErrSessionExpired) {
-		r.restoreRefreshRecord(ctx, attempt.prevRec)
+		if restoreErr := r.restoreRefreshRecord(ctx, attempt.prevRec); restoreErr != nil {
+			r.sendAlert(ctx, classifyAuthAlert(err))
+			return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed, Reauthenticated: reauthed}, errors.Join(fmt.Errorf("request bulk refresh: %w", err), restoreErr)
+		}
 		r.sendAlert(ctx, classifyAuthAlert(err))
 		return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("request bulk refresh: %w", err)
 	}
 
 	if errors.Is(err, mfclient.ErrInteractiveChallenge) {
-		r.restoreRefreshRecord(ctx, attempt.prevRec)
+		if restoreErr := r.restoreRefreshRecord(ctx, attempt.prevRec); restoreErr != nil {
+			r.sendAlert(ctx, classifyAuthAlert(err))
+			return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed, Reauthenticated: reauthed}, errors.Join(fmt.Errorf("request bulk refresh: %w", err), restoreErr)
+		}
 		r.sendAlert(ctx, classifyAuthAlert(err))
 		return Result{TokyoDate: attempt.date, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("request bulk refresh: %w", err)
 	}
@@ -349,42 +358,66 @@ func (r *Runner) checkDailyRecord(ctx context.Context, date string, rec *state.R
 	}
 }
 
+const maxDateRolloverRetries = 4
+
 func (r *Runner) prepareRefreshAttempt(ctx context.Context, reauthed bool) (preparedAttempt, Result, bool, error) {
-	attemptedAt := r.clock.Now()
-	attemptDate := clock.TokyoDate(attemptedAt)
+	for range maxDateRolloverRetries {
+		attemptedAt := r.clock.Now()
+		attemptDate := clock.TokyoDate(attemptedAt)
 
-	curRec, err := r.store.LoadRefreshRecord()
-	if err != nil {
-		return preparedAttempt{}, Result{
-			TokyoDate:       attemptDate,
-			Outcome:         OutcomeFailed,
-			Reauthenticated: reauthed,
-		}, true, fmt.Errorf("load refresh record: %w", err)
+		curRec, err := r.store.LoadRefreshRecord()
+		if err != nil {
+			return preparedAttempt{}, Result{
+				TokyoDate:       attemptDate,
+				Outcome:         OutcomeFailed,
+				Reauthenticated: reauthed,
+			}, true, fmt.Errorf("load refresh record: %w", err)
+		}
+
+		if res, handled, checkErr := r.checkDailyRecord(ctx, attemptDate, curRec); handled {
+			res.Reauthenticated = reauthed
+			return preparedAttempt{}, res, true, checkErr
+		}
+
+		if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
+			TokyoDate:   attemptDate,
+			Status:      state.StatusInFlight,
+			AttemptedAt: attemptedAt,
+		}); saveErr != nil {
+			r.sendAlert(ctx, stateSaveAlert("Could not persist in-flight refresh state before submitting refresh."))
+			return preparedAttempt{}, Result{
+				TokyoDate:       attemptDate,
+				Outcome:         OutcomeFailed,
+				Reauthenticated: reauthed,
+			}, true, fmt.Errorf("save in-flight refresh record: %w", saveErr)
+		}
+
+		postWriteDate := clock.TokyoDate(r.clock.Now())
+		if postWriteDate != attemptDate {
+			if restoreErr := r.restoreRefreshRecord(ctx, curRec); restoreErr != nil {
+				r.sendAlert(ctx, stateSaveAlert("Could not restore refresh state after Tokyo date rollover."))
+				return preparedAttempt{}, Result{
+					TokyoDate:       postWriteDate,
+					Outcome:         OutcomeFailed,
+					Reauthenticated: reauthed,
+				}, true, fmt.Errorf("restore refresh record after date rollover: %w", restoreErr)
+			}
+			continue
+		}
+
+		return preparedAttempt{
+			date:        attemptDate,
+			attemptedAt: attemptedAt,
+			prevRec:     curRec,
+		}, Result{}, false, nil
 	}
 
-	if res, handled, checkErr := r.checkDailyRecord(ctx, attemptDate, curRec); handled {
-		res.Reauthenticated = reauthed
-		return preparedAttempt{}, res, true, checkErr
-	}
-
-	if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
-		TokyoDate:   attemptDate,
-		Status:      state.StatusInFlight,
-		AttemptedAt: attemptedAt,
-	}); saveErr != nil {
-		r.sendAlert(ctx, stateSaveAlert("Could not persist in-flight refresh state before submitting refresh."))
-		return preparedAttempt{}, Result{
-			TokyoDate:       attemptDate,
-			Outcome:         OutcomeFailed,
-			Reauthenticated: reauthed,
-		}, true, fmt.Errorf("save in-flight refresh record: %w", saveErr)
-	}
-
-	return preparedAttempt{
-		date:        attemptDate,
-		attemptedAt: attemptedAt,
-		prevRec:     curRec,
-	}, Result{}, false, nil
+	finalDate := clock.TokyoDate(r.clock.Now())
+	return preparedAttempt{}, Result{
+		TokyoDate:       finalDate,
+		Outcome:         OutcomeFailed,
+		Reauthenticated: reauthed,
+	}, true, fmt.Errorf("prepare refresh attempt: Tokyo date rolled over %d consecutive times", maxDateRolloverRetries)
 }
 
 // CheckLogin verifies credentials by performing a full sign-in without
@@ -468,17 +501,20 @@ func (r *Runner) saveCookies(ctx context.Context, client MFClient) error {
 	return nil
 }
 
-func (r *Runner) restoreRefreshRecord(ctx context.Context, prevRec *state.RefreshRecord) {
+func (r *Runner) restoreRefreshRecord(ctx context.Context, prevRec *state.RefreshRecord) error {
 	if prevRec != nil {
 		if err := r.store.SaveRefreshRecord(*prevRec); err != nil {
 			r.logger.WarnContext(ctx, "restore prior refresh record failed", slog.Any("error", err))
+			return fmt.Errorf("restore prior refresh record: %w", err)
 		}
-		return
+		return nil
 	}
 	recordPath := filepath.Join(r.store.Dir(), "refresh-state.json")
 	if err := os.Remove(recordPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 		r.logger.WarnContext(ctx, "remove uncommitted in-flight refresh record failed", slog.Any("error", err))
+		return fmt.Errorf("remove uncommitted in-flight refresh record: %w", err)
 	}
+	return nil
 }
 
 func (r *Runner) sendAlert(ctx context.Context, a alert.Alert) {

@@ -1472,3 +1472,284 @@ func TestRunInFlightSyncDirFailureBlocksAndRecoversSafely(t *testing.T) {
 		t.Fatalf("client.refreshCalls after next-day run = %d, want 1", client.refreshCalls)
 	}
 }
+
+func TestRunMidnightRolloverDuringInFlightPersistence(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rolls_over_during_initial_in_flight_write_restores_prior_and_retries_for_new_day", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		// 2026-12-08 14:59:55 UTC == 2026-12-08 23:59:55 JST.
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC))
+
+		// Seed a prior 2026-12-07 acknowledged record so we can observe it being restored
+		// before preparing the 2026-12-09 attempt.
+		priorAckAt := time.Date(2026, 12, 7, 12, 0, 0, 0, time.UTC)
+		priorRec := state.RefreshRecord{
+			TokyoDate:      "2026-12-07",
+			Status:         state.StatusAcknowledged,
+			AttemptedAt:    priorAckAt.Add(-time.Second),
+			AcknowledgedAt: &priorAckAt,
+			AckSummary:     "prior-day-ack",
+		}
+		if err := state.NewStore(dir).SaveRefreshRecord(priorRec); err != nil {
+			t.Fatalf("seed prior refresh record: %v", err)
+		}
+
+		type writtenRecord struct {
+			tokyoDate string
+			status    state.RefreshStatus
+		}
+		var (
+			writeCount int
+			writes     []writtenRecord
+			seenBefore string
+		)
+		store := state.NewStoreWithHooks(dir, &state.WriteHooks{
+			BeforeRename: func(tmpPath, targetPath string) error {
+				if filepath.Base(targetPath) != "refresh-state.json" {
+					return nil
+				}
+				raw, readErr := os.ReadFile(tmpPath)
+				if readErr != nil {
+					return readErr
+				}
+				var rec state.RefreshRecord
+				if unmarshalErr := json.Unmarshal(raw, &rec); unmarshalErr != nil {
+					return unmarshalErr
+				}
+				writes = append(writes, writtenRecord{tokyoDate: rec.TokyoDate, status: rec.Status})
+				writeCount++
+				if writeCount == 1 {
+					// Advance clock across 00:00 JST during the first in_flight write.
+					clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+				}
+				if writeCount == 3 {
+					// On write 3 (new day's in_flight), targetPath must hold the restored priorRec.
+					curRaw, curErr := os.ReadFile(targetPath)
+					if curErr != nil {
+						return curErr
+					}
+					var cur state.RefreshRecord
+					if unmarshalErr := json.Unmarshal(curRaw, &cur); unmarshalErr != nil {
+						return unmarshalErr
+					}
+					seenBefore = cur.TokyoDate + ":" + string(cur.Status)
+				}
+				return nil
+			},
+		})
+
+		var inFlightOnRefresh []string
+		client := &mockMFClient{
+			onRefresh: func() {
+				rec, loadErr := store.LoadRefreshRecord()
+				if loadErr != nil {
+					t.Errorf("LoadRefreshRecord during refresh: %v", loadErr)
+					return
+				}
+				if rec != nil {
+					inFlightOnRefresh = append(inFlightOnRefresh, rec.TokyoDate+":"+string(rec.Status))
+				}
+			},
+		}
+
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		res1, err1 := r.Run(t.Context())
+		if err1 != nil {
+			t.Fatalf("first Run error: %v", err1)
+		}
+		if res1.TokyoDate != "2026-12-09" || res1.Outcome != runner.OutcomeAcknowledged {
+			t.Fatalf("res1 = %+v, want TokyoDate=2026-12-09 Outcome=acknowledged", res1)
+		}
+		wantWrites := []writtenRecord{
+			{tokyoDate: "2026-12-08", status: state.StatusInFlight},
+			{tokyoDate: "2026-12-07", status: state.StatusAcknowledged},
+			{tokyoDate: "2026-12-09", status: state.StatusInFlight},
+			{tokyoDate: "2026-12-09", status: state.StatusAcknowledged},
+		}
+		if !reflect.DeepEqual(writes, wantWrites) {
+			t.Fatalf("refresh-state writes = %+v, want %+v", writes, wantWrites)
+		}
+		if seenBefore != "2026-12-07:acknowledged" {
+			t.Fatalf("targetPath before 2026-12-09 in_flight = %q, want 2026-12-07:acknowledged", seenBefore)
+		}
+		if !reflect.DeepEqual(inFlightOnRefresh, []string{"2026-12-09:in_flight"}) {
+			t.Fatalf("inFlightOnRefresh = %v, want [2026-12-09:in_flight]", inFlightOnRefresh)
+		}
+
+		saved, loadErr := store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if saved == nil || saved.TokyoDate != "2026-12-09" || saved.Status != state.StatusAcknowledged {
+			t.Fatalf("saved record = %+v, want 2026-12-09 acknowledged", saved)
+		}
+
+		// Same-day rerun on 2026-12-09 skips without another POST.
+		res2, err2 := r.Run(t.Context())
+		if err2 != nil {
+			t.Fatalf("second Run error: %v", err2)
+		}
+		if res2.Outcome != runner.OutcomeSkippedAlreadyAcknowledged || res2.TokyoDate != "2026-12-09" {
+			t.Fatalf("res2 = %+v, want skipped_already_acknowledged for 2026-12-09", res2)
+		}
+		if client.refreshCalls != 1 {
+			t.Fatalf("client.refreshCalls = %d, want 1 total across both runs", client.refreshCalls)
+		}
+	})
+
+	t.Run("rolls_over_during_in_flight_write_when_new_day_already_acknowledged_skips_post", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC))
+		ackAt := time.Date(2026, 12, 8, 15, 0, 1, 0, time.UTC) // 2026-12-09 00:00:01 JST
+		if err := state.NewStore(dir).SaveRefreshRecord(state.RefreshRecord{
+			TokyoDate:      "2026-12-09",
+			Status:         state.StatusAcknowledged,
+			AttemptedAt:    ackAt.Add(-time.Second),
+			AcknowledgedAt: &ackAt,
+			AckSummary:     "new-day-already-ack",
+		}); err != nil {
+			t.Fatalf("seed refresh record: %v", err)
+		}
+
+		var rolledOver bool
+		store := state.NewStoreWithHooks(dir, &state.WriteHooks{
+			BeforeRename: func(_, targetPath string) error {
+				if filepath.Base(targetPath) == "refresh-state.json" && !rolledOver {
+					rolledOver = true
+					clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+				}
+				return nil
+			},
+		})
+
+		client := &mockMFClient{}
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		res, runErr := r.Run(t.Context())
+		if runErr != nil {
+			t.Fatalf("Run error: %v", runErr)
+		}
+		if res.TokyoDate != "2026-12-09" || res.Outcome != runner.OutcomeSkippedAlreadyAcknowledged {
+			t.Fatalf("res = %+v, want skipped_already_acknowledged for 2026-12-09", res)
+		}
+		if res.AckSummary != "new-day-already-ack" {
+			t.Fatalf("AckSummary = %q, want %q", res.AckSummary, "new-day-already-ack")
+		}
+		if client.refreshCalls != 0 {
+			t.Fatalf("client.refreshCalls = %d, want 0", client.refreshCalls)
+		}
+
+		saved, loadErr := store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if saved == nil || saved.TokyoDate != "2026-12-09" || saved.Status != state.StatusAcknowledged || saved.AckSummary != "new-day-already-ack" {
+			t.Fatalf("saved record = %+v, want restored 2026-12-09 acknowledged", saved)
+		}
+	})
+
+	t.Run("rolls_over_during_authenticated_retry_in_flight_write", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 14, 59, 55, 0, time.UTC))
+
+		var refreshWriteCount int
+		store := state.NewStoreWithHooks(dir, &state.WriteHooks{
+			BeforeRename: func(_, targetPath string) error {
+				if filepath.Base(targetPath) != "refresh-state.json" {
+					return nil
+				}
+				refreshWriteCount++
+				// Write 1 is initial in_flight (2026-12-08); write 2 is retry in_flight (2026-12-08).
+				if refreshWriteCount == 2 {
+					clk.Advance(10 * time.Second) // 2026-12-09 00:00:05 JST
+				}
+				return nil
+			},
+		})
+
+		var inFlightDatesOnRefresh []string
+		client := &mockMFClient{
+			refreshResults: []mockRefreshResult{
+				{err: mfclient.ErrSessionExpired},
+				{ack: mfclient.RefreshAck{Status: "retry-ok", AccountsUpdating: true}},
+			},
+			onRefresh: func() {
+				rec, loadErr := store.LoadRefreshRecord()
+				if loadErr != nil {
+					t.Errorf("LoadRefreshRecord during refresh: %v", loadErr)
+					return
+				}
+				if rec != nil {
+					inFlightDatesOnRefresh = append(inFlightDatesOnRefresh, rec.TokyoDate)
+				}
+			},
+		}
+
+		r, err := runner.New(runner.Config{
+			Store:           store,
+			Client:          client,
+			Creds:           mockCredsStore{},
+			Clock:           clk,
+			HasSavedSession: true,
+		})
+		if err != nil {
+			t.Fatalf("runner.New: %v", err)
+		}
+
+		res1, err1 := r.Run(t.Context())
+		if err1 != nil {
+			t.Fatalf("first Run error: %v", err1)
+		}
+		if res1.TokyoDate != "2026-12-09" || res1.Outcome != runner.OutcomeAcknowledged || !res1.Reauthenticated {
+			t.Fatalf("res1 = %+v, want acknowledged/reauthenticated for 2026-12-09", res1)
+		}
+		if !reflect.DeepEqual(inFlightDatesOnRefresh, []string{"2026-12-08", "2026-12-09"}) {
+			t.Fatalf("inFlightDatesOnRefresh = %v, want [2026-12-08 2026-12-09]", inFlightDatesOnRefresh)
+		}
+
+		saved, loadErr := store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if saved == nil || saved.TokyoDate != "2026-12-09" || saved.Status != state.StatusAcknowledged {
+			t.Fatalf("saved record = %+v, want 2026-12-09 acknowledged", saved)
+		}
+
+		res2, err2 := r.Run(t.Context())
+		if err2 != nil {
+			t.Fatalf("second Run error: %v", err2)
+		}
+		if res2.Outcome != runner.OutcomeSkippedAlreadyAcknowledged || res2.TokyoDate != "2026-12-09" {
+			t.Fatalf("res2 = %+v, want skipped_already_acknowledged for 2026-12-09", res2)
+		}
+		if client.refreshCalls != 2 {
+			t.Fatalf("client.refreshCalls = %d, want 2 (initial expired + 1 retry)", client.refreshCalls)
+		}
+	})
+}
