@@ -45,33 +45,41 @@ func NewEnvStore(prefix string) *EnvStore {
 
 // Email returns the MoneyForward login email from the environment.
 func (s *EnvStore) Email(ctx context.Context) (string, error) {
-	return s.lookup(ctx, "EMAIL")
+	return s.lookupTrimmed(ctx, "EMAIL")
 }
 
 // Password returns the MoneyForward login password from the environment.
 func (s *EnvStore) Password(ctx context.Context) (string, error) {
-	return s.lookup(ctx, "PASSWORD")
+	return s.lookupExact(ctx, "PASSWORD")
 }
 
 // TOTPSeed returns the Base32 TOTP seed from the environment.
 func (s *EnvStore) TOTPSeed(ctx context.Context) (string, error) {
-	return s.lookup(ctx, "TOTP_SEED")
+	return s.lookupTrimmed(ctx, "TOTP_SEED")
 }
 
-func (s *EnvStore) lookup(ctx context.Context, suffix string) (string, error) {
+func (s *EnvStore) lookupTrimmed(ctx context.Context, suffix string) (string, error) {
+	raw, err := s.lookupExact(ctx, suffix)
+	if err != nil {
+		return "", err
+	}
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return "", fmt.Errorf("%s%s: %w", s.prefix, suffix, ErrSecretNotFound)
+	}
+	return val, nil
+}
+
+func (s *EnvStore) lookupExact(ctx context.Context, suffix string) (string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	name := s.prefix + suffix
 	raw, ok := os.LookupEnv(name)
-	if !ok {
+	if !ok || raw == "" {
 		return "", fmt.Errorf("%s: %w", name, ErrSecretNotFound)
 	}
-	val := strings.TrimSpace(raw)
-	if val == "" {
-		return "", fmt.Errorf("%s: %w", name, ErrSecretNotFound)
-	}
-	return val, nil
+	return raw, nil
 }
 
 // FileStore reads credentials lazily from permission-checked regular files

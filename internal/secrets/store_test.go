@@ -34,8 +34,14 @@ func TestEnvStore(t *testing.T) {
 	}
 
 	pass, err := store.Password(t.Context())
-	if err != nil || pass != "pass-1234" {
-		t.Fatalf("Password() = (%q, %v), want (%q, nil)", pass, err, "pass-1234")
+	if err != nil || pass != "\tpass-1234\r\n" {
+		t.Fatalf("Password() = (%q, %v), want (%q, nil)", pass, err, "\tpass-1234\r\n")
+	}
+
+	t.Setenv("MF_PASSWORD", "  pass-1234  ")
+	pass, err = store.Password(t.Context())
+	if err != nil || pass != "  pass-1234  " {
+		t.Fatalf("spaced Password() = (%q, %v), want (%q, nil)", pass, err, "  pass-1234  ")
 	}
 
 	seed, err := store.TOTPSeed(t.Context())
@@ -43,9 +49,26 @@ func TestEnvStore(t *testing.T) {
 		t.Fatalf("TOTPSeed() = (%q, %v), want (%q, nil)", seed, err, "JBSWY3DPEHPK3PXP")
 	}
 
-	t.Setenv("MF_PASSWORD", "   \n")
+	t.Setenv("MF_PASSWORD", "")
 	if _, passErr := store.Password(t.Context()); !errors.Is(passErr, ErrSecretNotFound) {
-		t.Fatalf("whitespace Password() err = %v, want ErrSecretNotFound", passErr)
+		t.Fatalf("empty Password() err = %v, want ErrSecretNotFound", passErr)
+	}
+
+	if unsetErr := os.Unsetenv("MF_PASSWORD"); unsetErr != nil {
+		t.Fatalf("Unsetenv(MF_PASSWORD): %v", unsetErr)
+	}
+	if _, passErr := store.Password(t.Context()); !errors.Is(passErr, ErrSecretNotFound) {
+		t.Fatalf("unset Password() err = %v, want ErrSecretNotFound", passErr)
+	}
+
+	t.Setenv("MF_EMAIL", "   \n")
+	if _, emailErr := store.Email(t.Context()); !errors.Is(emailErr, ErrSecretNotFound) {
+		t.Fatalf("whitespace Email() err = %v, want ErrSecretNotFound", emailErr)
+	}
+
+	t.Setenv("MF_TOTP_SEED", " \t\r\n")
+	if _, seedErr := store.TOTPSeed(t.Context()); !errors.Is(seedErr, ErrSecretNotFound) {
+		t.Fatalf("whitespace TOTPSeed() err = %v, want ErrSecretNotFound", seedErr)
 	}
 
 	custom := NewEnvStore("CUSTOM_")
