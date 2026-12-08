@@ -50,9 +50,11 @@ Optional alert webhook: set `-webhook-url` or `MF_ALERT_WEBHOOK_URL`.
 
 ## Opt-in Live Checks
 
-Live tests are skipped by default during `go test ./...`. Run explicitly from the NAS when credentials are configured:
+Live tests are skipped by default during `go test ./...`. `MF_LIVE_TEST=1` and `MF_LIVE_REFRESH=1` are read only from the invoking environment (they are ignored if placed in `.env`). Opt in explicitly from the NAS using the Make targets:
 
 ```sh
 make live-login
 make live-refresh
 ```
+
+Once the invoking environment opt-in gate passes, `.env` is still loaded for credentials (with existing shell environment variables taking precedence).
