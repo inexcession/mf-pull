@@ -1,0 +1,1352 @@
+package runner
+
+import (
+	"bytes"
+	"context"
+	"encoding/base32"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"mf-pull/internal/alert"
+	"mf-pull/internal/clock"
+	"mf-pull/internal/mfclient"
+	"mf-pull/internal/redact"
+	"mf-pull/internal/state"
+	"mf-pull/internal/totp"
+)
+
+const (
+	testEmail    = "acceptance-user@example.test"
+	testPassword = "FixtureSecret!2026"
+	testTOTPSeed = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" // base32("12345678901234567890")
+	cookieName   = "_mf_session"
+)
+
+type countingSecrets struct {
+	email    string
+	password string
+	totpSeed string
+
+	emailCalls    atomic.Int32
+	passwordCalls atomic.Int32
+	totpCalls     atomic.Int32
+}
+
+func (s *countingSecrets) Email(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.emailCalls.Add(1)
+	return s.email, nil
+}
+
+func (s *countingSecrets) Password(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.passwordCalls.Add(1)
+	return s.password, nil
+}
+
+func (s *countingSecrets) TOTPSeed(ctx context.Context) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	s.totpCalls.Add(1)
+	return s.totpSeed, nil
+}
+
+type syncBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+type capturingNotifier struct {
+	mu     sync.Mutex
+	alerts []alert.Alert
+	logger *alert.LogNotifier
+}
+
+func (n *capturingNotifier) Notify(ctx context.Context, a alert.Alert) error {
+	n.mu.Lock()
+	n.alerts = append(n.alerts, a)
+	n.mu.Unlock()
+	if n.logger != nil {
+		return n.logger.Notify(ctx, a)
+	}
+	return nil
+}
+
+func (n *capturingNotifier) Alerts() []alert.Alert {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	out := make([]alert.Alert, len(n.alerts))
+	copy(out, n.alerts)
+	return out
+}
+
+func (n *capturingNotifier) Count() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return len(n.alerts)
+}
+
+type verifyBehavior int
+
+const (
+	verifyRedirectSignIn verifyBehavior = iota
+	verifyHTTP200SignIn
+	verifyChallenge
+)
+
+type signInBehavior int
+
+const (
+	signInNormal signInBehavior = iota
+	signInRejectPassword
+	signInRejectTOTP
+	signInChallenge
+)
+
+type refreshBehavior int
+
+const (
+	refreshAccepted202 refreshBehavior = iota
+	refreshUpdating200
+	refreshGeneric200HTML
+	refreshHijackDrop
+	refreshEchoSecrets500
+)
+
+type fakeMFServer struct {
+	t   *testing.T
+	srv *httptest.Server
+
+	mu                    sync.Mutex
+	expectedEmail         string
+	expectedPassword      string
+	totpSeed              string
+	nowFn                 func() time.Time
+	validSessions         map[string]bool
+	nextSignInCookie      string
+	rotateCookieOnRefresh string
+	verifyBehavior        verifyBehavior
+	signInBehavior        signInBehavior
+	refreshBehavior       refreshBehavior
+	rejectedTOTPCode      string
+	onPasswordSubmit      func()
+	refreshEntered        chan struct{}
+	refreshRelease        <-chan struct{}
+
+	seq                int
+	verifyCSRF         string
+	signInCSRF         string
+	totpCSRF           string
+	lastIssuedCookie   string
+	lastSubmittedTOTP  string
+	totalRequests      int
+	verifyCalls        int
+	signInGetCalls     int
+	passwordPostCalls  int
+	totpPostCalls      int
+	refreshCalls       int
+	seenRefreshCookies []string
+}
+
+func newFakeMFServer(t *testing.T, clk clock.Clock) *fakeMFServer {
+	t.Helper()
+	f := &fakeMFServer{
+		t:                t,
+		expectedEmail:    testEmail,
+		expectedPassword: testPassword,
+		totpSeed:         testTOTPSeed,
+		nowFn:            clk.Now,
+		validSessions:    make(map[string]bool),
+		nextSignInCookie: "mf-session-fresh-1",
+	}
+	f.srv = httptest.NewTLSServer(http.HandlerFunc(f.handle))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+func (f *fakeMFServer) URL() string {
+	return f.srv.URL
+}
+
+func (f *fakeMFServer) Host() string {
+	u, err := url.Parse(f.srv.URL)
+	if err != nil {
+		f.t.Fatalf("parse server URL: %v", err)
+	}
+	return u.Hostname()
+}
+
+func (f *fakeMFServer) HTTPClient() *http.Client {
+	return f.srv.Client()
+}
+
+func (f *fakeMFServer) SetValidSession(val string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.validSessions[val] = true
+}
+
+func (f *fakeMFServer) ClearSessions() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	clear(f.validSessions)
+}
+
+func (f *fakeMFServer) SetRotateCookieOnRefresh(val string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.rotateCookieOnRefresh = val
+}
+
+func (f *fakeMFServer) SetVerifyBehavior(b verifyBehavior) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.verifyBehavior = b
+}
+
+func (f *fakeMFServer) SetSignInBehavior(b signInBehavior) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.signInBehavior = b
+}
+
+func (f *fakeMFServer) SetRefreshBehavior(b refreshBehavior) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.refreshBehavior = b
+}
+
+func (f *fakeMFServer) handle(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.totalRequests++
+	f.mu.Unlock()
+
+	switch {
+	case r.Method == http.MethodGet && r.URL.Path == "/accounts":
+		f.handleVerify(w, r)
+	case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+		f.handleSignInPage(w)
+	case r.Method == http.MethodPost && r.URL.Path == "/sign_in/password":
+		f.handlePasswordSubmit(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/sign_in/totp":
+		f.handleTOTPSubmit(w, r)
+	case r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all":
+		f.handleRefresh(w, r)
+	default:
+		http.NotFound(w, r)
+	}
+}
+
+func (f *fakeMFServer) hasValidCookie(r *http.Request) (string, bool) {
+	c, err := r.Cookie(cookieName)
+	if err != nil || c.Value == "" {
+		return "", false
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return c.Value, f.validSessions[c.Value]
+}
+
+func (f *fakeMFServer) handleVerify(w http.ResponseWriter, r *http.Request) {
+	f.mu.Lock()
+	f.verifyCalls++
+	behavior := f.verifyBehavior
+	f.mu.Unlock()
+
+	if _, ok := f.hasValidCookie(r); ok {
+		f.mu.Lock()
+		f.seq++
+		csrf := fmt.Sprintf("csrf-accounts-%d", f.seq)
+		f.verifyCSRF = csrf
+		f.mu.Unlock()
+
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta name="csrf-token" content="%s"></head><body data-mf-authenticated="true"><div id="accounts_summary">Summary</div><a href="/accounts/refresh_all">Refresh</a></body></html>`, csrf)
+		return
+	}
+
+	switch behavior {
+	case verifyHTTP200SignIn:
+		f.writeSignInHTML(w, http.StatusOK)
+	case verifyChallenge:
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<!doctype html><html><body data-mf-challenge="true">Please verify you are human (CAPTCHA)</body></html>`)
+	case verifyRedirectSignIn:
+		fallthrough
+	default:
+		http.Redirect(w, r, "/sign_in", http.StatusFound)
+	}
+}
+
+func (f *fakeMFServer) handleSignInPage(w http.ResponseWriter) {
+	f.mu.Lock()
+	f.signInGetCalls++
+	behavior := f.signInBehavior
+	f.mu.Unlock()
+
+	if behavior == signInChallenge {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<!doctype html><html><body data-mf-challenge="true">Interactive device verification required</body></html>`)
+		return
+	}
+
+	f.writeSignInHTML(w, http.StatusOK)
+}
+
+func (f *fakeMFServer) writeSignInHTML(w http.ResponseWriter, status int) {
+	f.mu.Lock()
+	f.seq++
+	csrf := fmt.Sprintf("csrf-signin-%d", f.seq)
+	f.signInCSRF = csrf
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(status)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><title>Sign In</title><meta name="csrf-token" content="%s"></head><body data-mf-page="sign_in"><form action="/sign_in/password" method="post"><input type="hidden" name="authenticity_token" value="%s"><input type="email" name="mfid_user[email]"><input type="password" name="mfid_user[password]"></form></body></html>`, csrf, csrf)
+}
+
+func (f *fakeMFServer) handlePasswordSubmit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+
+	f.mu.Lock()
+	f.passwordPostCalls++
+	wantCSRF := f.signInCSRF
+	wantEmail := f.expectedEmail
+	wantPassword := f.expectedPassword
+	behavior := f.signInBehavior
+	hook := f.onPasswordSubmit
+	f.mu.Unlock()
+
+	if r.FormValue("authenticity_token") != wantCSRF || wantCSRF == "" {
+		http.Error(w, "invalid csrf token", http.StatusForbidden)
+		return
+	}
+
+	if hook != nil {
+		hook()
+	}
+
+	if behavior == signInChallenge {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<!doctype html><html><body data-mf-challenge="true">Device verification required</body></html>`)
+		return
+	}
+
+	email := r.FormValue("mfid_user[email]")
+	password := r.FormValue("mfid_user[password]")
+	if behavior == signInRejectPassword || email != wantEmail || password != wantPassword {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `<!doctype html><html><body data-mf-page="sign_in" data-mf-error="true">Invalid email or password</body></html>`)
+		return
+	}
+
+	f.mu.Lock()
+	f.seq++
+	totpCSRF := fmt.Sprintf("csrf-totp-%d", f.seq)
+	f.totpCSRF = totpCSRF
+	f.mu.Unlock()
+
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta name="csrf-token" content="%s"></head><body data-mf-page="totp"><form action="/sign_in/totp" method="post"><input type="hidden" name="authenticity_token" value="%s"><input type="text" name="otp_attempt"></form></body></html>`, totpCSRF, totpCSRF)
+}
+
+func (f *fakeMFServer) handleTOTPSubmit(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Error(w, "bad form", http.StatusBadRequest)
+		return
+	}
+
+	f.mu.Lock()
+	f.totpPostCalls++
+	wantCSRF := f.totpCSRF
+	seed := f.totpSeed
+	now := f.nowFn()
+	behavior := f.signInBehavior
+	rejectedCode := f.rejectedTOTPCode
+	nextCookie := f.nextSignInCookie
+	f.mu.Unlock()
+
+	if r.FormValue("authenticity_token") != wantCSRF || wantCSRF == "" {
+		http.Error(w, "invalid totp csrf token", http.StatusForbidden)
+		return
+	}
+
+	if behavior == signInChallenge {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<!doctype html><html><body data-mf-challenge="true">CAPTCHA required</body></html>`)
+		return
+	}
+
+	submitted := r.FormValue("otp_attempt")
+	expectedCode, err := totp.Generate(seed, now)
+	if err != nil {
+		http.Error(w, "server totp error", http.StatusInternalServerError)
+		return
+	}
+
+	f.mu.Lock()
+	f.lastSubmittedTOTP = submitted
+	f.mu.Unlock()
+
+	if behavior == signInRejectTOTP || (rejectedCode != "" && submitted == rejectedCode) || submitted != expectedCode {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = io.WriteString(w, `<!doctype html><html><body data-mf-page="totp" data-mf-error="true">Invalid verification code</body></html>`)
+		return
+	}
+
+	f.mu.Lock()
+	f.seq++
+	sessionCookie := fmt.Sprintf("%s-%d", nextCookie, f.seq)
+	f.validSessions[sessionCookie] = true
+	f.lastIssuedCookie = sessionCookie
+	f.mu.Unlock()
+
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    sessionCookie,
+		Path:     "/",
+		HttpOnly: true,
+		Secure:   true,
+		SameSite: http.SameSiteLaxMode,
+	})
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.WriteString(w, `<!doctype html><html><body>Signed in</body></html>`)
+}
+
+func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
+	cookieVal, valid := f.hasValidCookie(r)
+	if !valid {
+		http.Redirect(w, r, "/sign_in", http.StatusFound)
+		return
+	}
+
+	f.mu.Lock()
+	wantCSRF := f.verifyCSRF
+	behavior := f.refreshBehavior
+	rotated := f.rotateCookieOnRefresh
+	enteredCh := f.refreshEntered
+	releaseCh := f.refreshRelease
+	password := f.expectedPassword
+	seed := f.totpSeed
+	totpCode := f.lastSubmittedTOTP
+	f.mu.Unlock()
+
+	if r.Header.Get("X-CSRF-Token") != wantCSRF || wantCSRF == "" {
+		http.Error(w, "missing or invalid X-CSRF-Token", http.StatusForbidden)
+		return
+	}
+	if r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+		http.Error(w, "missing X-Requested-With", http.StatusBadRequest)
+		return
+	}
+
+	_, _ = io.Copy(io.Discard, r.Body)
+
+	f.mu.Lock()
+	f.refreshCalls++
+	f.seenRefreshCookies = append(f.seenRefreshCookies, cookieVal)
+	f.mu.Unlock()
+
+	if enteredCh != nil {
+		select {
+		case enteredCh <- struct{}{}:
+		default:
+		}
+	}
+	if releaseCh != nil {
+		<-releaseCh
+	}
+
+	if rotated != "" {
+		f.mu.Lock()
+		delete(f.validSessions, cookieVal)
+		f.validSessions[rotated] = true
+		f.lastIssuedCookie = rotated
+		f.mu.Unlock()
+
+		http.SetCookie(w, &http.Cookie{
+			Name:     cookieName,
+			Value:    rotated,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   true,
+			SameSite: http.SameSiteLaxMode,
+		})
+	}
+
+	switch behavior {
+	case refreshHijackDrop:
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			f.t.Errorf("ResponseWriter does not implement http.Hijacker")
+			http.Error(w, "hijack unsupported", http.StatusInternalServerError)
+			return
+		}
+		conn, _, err := hj.Hijack()
+		if err != nil {
+			f.t.Errorf("Hijack failed: %v", err)
+			return
+		}
+		_ = conn.Close()
+		return
+
+	case refreshEchoSecrets500:
+		echo := fmt.Sprintf("echoed: %s %s %s %s", password, seed, totpCode, cookieVal)
+		w.Header().Set("X-Echo-Secrets", echo)
+		w.Header().Set("Set-Cookie", fmt.Sprintf("%s=%s; Path=/; HttpOnly; Secure", cookieName, cookieVal))
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusInternalServerError)
+		_, _ = io.WriteString(w, "upstream error: "+echo)
+		return
+
+	case refreshGeneric200HTML:
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<html><body>OK</body></html>`)
+		return
+
+	case refreshUpdating200:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `{"status":"updating","accounts_updating":true}`)
+		return
+
+	case refreshAccepted202:
+		fallthrough
+	default:
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = io.WriteString(w, `{"status":"accepted","accounts_updating":true}`)
+	}
+}
+
+type acceptanceHarness struct {
+	dir      string
+	store    *state.Store
+	clk      *clock.FixedClock
+	srv      *fakeMFServer
+	creds    *countingSecrets
+	scrubber *redact.Scrubber
+	logBuf   *syncBuffer
+	logger   *slog.Logger
+	alerts   *capturingNotifier
+	notifier *alert.DedupNotifier
+}
+
+func newAcceptanceHarness(t *testing.T, startTime time.Time) *acceptanceHarness {
+	t.Helper()
+	dir := t.TempDir()
+	store := state.NewStore(dir)
+	clk := clock.NewFixed(startTime)
+	srv := newFakeMFServer(t, clk)
+	creds := &countingSecrets{
+		email:    testEmail,
+		password: testPassword,
+		totpSeed: testTOTPSeed,
+	}
+	scrubber := redact.NewScrubber()
+	logBuf := &syncBuffer{}
+	logger := slog.New(redact.NewSlogHandler(
+		slog.NewJSONHandler(logBuf, &slog.HandlerOptions{Level: slog.LevelDebug}),
+		scrubber,
+	))
+	capNotif := &capturingNotifier{
+		logger: alert.NewLogNotifier(logger),
+	}
+	notifier := alert.NewDedupNotifier(capNotif, &AlertStateAdapter{Store: store}, scrubber, clk.Now)
+
+	return &acceptanceHarness{
+		dir:      dir,
+		store:    store,
+		clk:      clk,
+		srv:      srv,
+		creds:    creds,
+		scrubber: scrubber,
+		logBuf:   logBuf,
+		logger:   logger,
+		alerts:   capNotif,
+		notifier: notifier,
+	}
+}
+
+func (h *acceptanceHarness) newRunner(t *testing.T, store *state.Store) *Runner {
+	t.Helper()
+	if store == nil {
+		store = h.store
+	}
+	cookies, err := store.Cookies().Load()
+	if err != nil {
+		t.Fatalf("Cookies().Load: %v", err)
+	}
+	client, err := mfclient.New(mfclient.Config{
+		Endpoints: mfclient.Endpoints{
+			BaseURL:   h.srv.URL(),
+			IDBaseURL: h.srv.URL(),
+		},
+		HTTPClient:     h.srv.HTTPClient(),
+		Clock:          h.clk,
+		Scrubber:       h.scrubber,
+		Logger:         h.logger,
+		InitialCookies: cookies,
+	})
+	if err != nil {
+		t.Fatalf("mfclient.New: %v", err)
+	}
+
+	r, err := New(Config{
+		Store:           store,
+		Client:          client,
+		Creds:           h.creds,
+		Clock:           h.clk,
+		Notifier:        h.notifier,
+		Logger:          h.logger,
+		HasSavedSession: len(cookies) > 0,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	return r
+}
+
+func seedCookie(t *testing.T, h *acceptanceHarness, val string) {
+	t.Helper()
+	err := h.store.Cookies().Save([]state.StoredCookie{
+		{
+			Name:     cookieName,
+			Value:    val,
+			Path:     "/",
+			Domain:   h.srv.Host(),
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		},
+	})
+	if err != nil {
+		t.Fatalf("seedCookie Save: %v", err)
+	}
+}
+
+// Acceptance Row 1: Saved session works and the server rotates its cookie.
+func TestAcceptance_SavedSessionRotatesCookieWithoutReadingCredentials(t *testing.T) {
+	t.Parallel()
+
+	h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	const initialCookie = "saved-cookie-v1"
+	const rotatedCookie = "rotated-cookie-v2"
+
+	h.srv.SetValidSession(initialCookie)
+	h.srv.SetRotateCookieOnRefresh(rotatedCookie)
+	seedCookie(t, h, initialCookie)
+
+	r1 := h.newRunner(t, nil)
+	res1, err := r1.Run(t.Context())
+	if err != nil {
+		t.Fatalf("first Run error: %v", err)
+	}
+	if res1.Outcome != OutcomeAcknowledged || res1.Reauthenticated {
+		t.Fatalf("first Run result = %+v, want OutcomeAcknowledged without reauth", res1)
+	}
+	if h.creds.emailCalls.Load() != 0 || h.creds.passwordCalls.Load() != 0 || h.creds.totpCalls.Load() != 0 {
+		t.Fatalf("credentials read on saved session: email=%d password=%d totp=%d",
+			h.creds.emailCalls.Load(), h.creds.passwordCalls.Load(), h.creds.totpCalls.Load())
+	}
+
+	savedCookies, err := h.store.Cookies().Load()
+	if err != nil {
+		t.Fatalf("Cookies().Load after rotation: %v", err)
+	}
+	if len(savedCookies) != 1 || savedCookies[0].Value != rotatedCookie {
+		t.Fatalf("savedCookies = %+v, want single cookie %q", savedCookies, rotatedCookie)
+	}
+
+	// Second independent process on the next Tokyo date uses rotatedCookie and reads 0 credentials.
+	h.clk.Advance(24 * time.Hour)
+	h.srv.SetRotateCookieOnRefresh("")
+
+	r2 := h.newRunner(t, nil)
+	res2, err := r2.Run(t.Context())
+	if err != nil {
+		t.Fatalf("second Run error: %v", err)
+	}
+	if res2.Outcome != OutcomeAcknowledged || res2.Reauthenticated {
+		t.Fatalf("second Run result = %+v, want OutcomeAcknowledged without reauth", res2)
+	}
+	if h.creds.emailCalls.Load() != 0 || h.creds.passwordCalls.Load() != 0 || h.creds.totpCalls.Load() != 0 {
+		t.Fatalf("credentials read on second run: email=%d password=%d totp=%d",
+			h.creds.emailCalls.Load(), h.creds.passwordCalls.Load(), h.creds.totpCalls.Load())
+	}
+
+	h.srv.mu.Lock()
+	seen := append([]string(nil), h.srv.seenRefreshCookies...)
+	h.srv.mu.Unlock()
+	if len(seen) != 2 || seen[0] != initialCookie || seen[1] != rotatedCookie {
+		t.Fatalf("refresh cookies seen = %v, want [%q %q]", seen, initialCookie, rotatedCookie)
+	}
+}
+
+// Acceptance Row 2: Session expires remotely.
+func TestAcceptance_SessionExpiresRemotely(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name     string
+		behavior verifyBehavior
+	}{
+		{name: "RedirectToSignIn", behavior: verifyRedirectSignIn},
+		{name: "SignInPageWithHTTP200", behavior: verifyHTTP200SignIn},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+			h.srv.SetVerifyBehavior(tc.behavior)
+			seedCookie(t, h, "stale-expired-cookie")
+
+			r := h.newRunner(t, nil)
+			res, err := r.Run(t.Context())
+			if err != nil {
+				t.Fatalf("Run error: %v", err)
+			}
+			if res.Outcome != OutcomeAcknowledged || !res.Reauthenticated {
+				t.Fatalf("Run result = %+v, want OutcomeAcknowledged with Reauthenticated=true", res)
+			}
+
+			h.srv.mu.Lock()
+			signInGets := h.srv.signInGetCalls
+			pwPosts := h.srv.passwordPostCalls
+			totpPosts := h.srv.totpPostCalls
+			verifies := h.srv.verifyCalls
+			refreshes := h.srv.refreshCalls
+			h.srv.mu.Unlock()
+
+			if signInGets != 1 || pwPosts != 1 || totpPosts != 1 {
+				t.Fatalf("expected single sign-in attempt, got get=%d pw=%d totp=%d", signInGets, pwPosts, totpPosts)
+			}
+			if verifies != 2 {
+				t.Fatalf("verifyCalls = %d, want 2 (initial expired check + post-signin verification)", verifies)
+			}
+			if refreshes != 1 {
+				t.Fatalf("refreshCalls = %d, want 1", refreshes)
+			}
+		})
+	}
+}
+
+// Acceptance Row 3: TOTP clock crosses a code boundary.
+func TestAcceptance_TOTPClockCrossesBoundary(t *testing.T) {
+	t.Parallel()
+
+	// RFC 6238 SHA1 test vector: secret "12345678901234567890" at t=59 -> 8-digit "94287082", 6-digit "287082".
+	rawSecret := []byte("12345678901234567890")
+	if gotSeed := base32.StdEncoding.EncodeToString(rawSecret); gotSeed != testTOTPSeed {
+		t.Fatalf("encoded seed = %q, want %q", gotSeed, testTOTPSeed)
+	}
+	t59 := time.Unix(59, 0).UTC()
+	vec8, err := totp.GenerateRaw(rawSecret, t59, totp.Options{
+		Digits:    8,
+		Period:    30 * time.Second,
+		Algorithm: totp.AlgorithmSHA1,
+	})
+	if err != nil {
+		t.Fatalf("GenerateRaw(t=59): %v", err)
+	}
+	if vec8 != "94287082" {
+		t.Fatalf("RFC 6238 8-digit vector at t=59 = %q, want %q", vec8, "94287082")
+	}
+	code59, err := totp.Generate(testTOTPSeed, t59)
+	if err != nil {
+		t.Fatalf("totp.Generate(t=59): %v", err)
+	}
+	if code59 != "287082" {
+		t.Fatalf("6-digit TOTP at t=59 = %q, want %q", code59, "287082")
+	}
+
+	h := newAcceptanceHarness(t, t59)
+	seedCookie(t, h, "expired-at-t59")
+
+	t61 := time.Unix(61, 0).UTC()
+	code61, err := totp.Generate(testTOTPSeed, t61)
+	if err != nil {
+		t.Fatalf("totp.Generate(t=61): %v", err)
+	}
+	if code61 == code59 {
+		t.Fatalf("expected distinct TOTP codes across boundary t=59 (%s) and t=61 (%s)", code59, code61)
+	}
+
+	h.srv.mu.Lock()
+	h.srv.rejectedTOTPCode = code59
+	h.srv.onPasswordSubmit = func() {
+		h.clk.Set(t61)
+	}
+	h.srv.mu.Unlock()
+
+	r := h.newRunner(t, nil)
+	res, err := r.Run(t.Context())
+	if err != nil {
+		t.Fatalf("Run across TOTP boundary failed: %v", err)
+	}
+	if res.Outcome != OutcomeAcknowledged || !res.Reauthenticated {
+		t.Fatalf("Run result = %+v, want OutcomeAcknowledged with Reauthenticated=true", res)
+	}
+
+	h.srv.mu.Lock()
+	submitted := h.srv.lastSubmittedTOTP
+	refreshes := h.srv.refreshCalls
+	h.srv.mu.Unlock()
+
+	if submitted != code61 {
+		t.Fatalf("submitted TOTP = %q, want t=61 code %q (rejected t=59 code %q)", submitted, code61, code59)
+	}
+	if refreshes != 1 {
+		t.Fatalf("refreshCalls = %d, want 1", refreshes)
+	}
+}
+
+// Acceptance Row 4: Password or TOTP is rejected, or an interactive challenge appears.
+func TestAcceptance_AuthRejectedOrInteractiveChallenge(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name           string
+		signInBehavior signInBehavior
+		wantErr        error
+		wantAlertKey   string
+	}{
+		{
+			name:           "PasswordRejected",
+			signInBehavior: signInRejectPassword,
+			wantErr:        mfclient.ErrInvalidCredentials,
+			wantAlertKey:   "auth_invalid_credentials",
+		},
+		{
+			name:           "TOTPRejected",
+			signInBehavior: signInRejectTOTP,
+			wantErr:        mfclient.ErrInvalidTOTP,
+			wantAlertKey:   "auth_invalid_totp",
+		},
+		{
+			name:           "InteractiveChallenge",
+			signInBehavior: signInChallenge,
+			wantErr:        mfclient.ErrInteractiveChallenge,
+			wantAlertKey:   "auth_interactive_challenge",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+			h.srv.SetSignInBehavior(tc.signInBehavior)
+
+			// 1st failure: stops before refresh, returns error, sends 1 actionable alert.
+			r1 := h.newRunner(t, nil)
+			res1, err1 := r1.Run(t.Context())
+			if !errors.Is(err1, tc.wantErr) {
+				t.Fatalf("1st Run error = %v, want %v", err1, tc.wantErr)
+			}
+			if res1.Outcome != OutcomeFailed {
+				t.Fatalf("1st Outcome = %q, want %q", res1.Outcome, OutcomeFailed)
+			}
+			h.srv.mu.Lock()
+			refreshes := h.srv.refreshCalls
+			h.srv.mu.Unlock()
+			if refreshes != 0 {
+				t.Fatalf("refreshCalls = %d after auth failure, want 0", refreshes)
+			}
+			alerts := h.alerts.Alerts()
+			if len(alerts) != 1 || alerts[0].Key != tc.wantAlertKey || alerts[0].Action == "" {
+				t.Fatalf("alerts after 1st failure = %+v, want 1 actionable alert with key %q", alerts, tc.wantAlertKey)
+			}
+
+			// 2nd identical failure: duplicate alert is suppressed.
+			h.clk.Advance(5 * time.Minute)
+			r2 := h.newRunner(t, nil)
+			res2, err2 := r2.Run(t.Context())
+			if !errors.Is(err2, tc.wantErr) {
+				t.Fatalf("2nd Run error = %v, want %v", err2, tc.wantErr)
+			}
+			if res2.Outcome != OutcomeFailed {
+				t.Fatalf("2nd Outcome = %q, want %q", res2.Outcome, OutcomeFailed)
+			}
+			if h.alerts.Count() != 1 {
+				t.Fatalf("alertCount = %d after repeat failure, want 1 (deduped)", h.alerts.Count())
+			}
+
+			// Recovery: flip server back to normal and succeed.
+			h.clk.Advance(5 * time.Minute)
+			h.srv.SetSignInBehavior(signInNormal)
+			r3 := h.newRunner(t, nil)
+			res3, err3 := r3.Run(t.Context())
+			if err3 != nil {
+				t.Fatalf("recovery Run error: %v", err3)
+			}
+			if res3.Outcome != OutcomeAcknowledged {
+				t.Fatalf("recovery Outcome = %q, want %q", res3.Outcome, OutcomeAcknowledged)
+			}
+
+			// Next Tokyo date: expire session and trigger the same failure -> alert fires again.
+			h.clk.Advance(24 * time.Hour)
+			h.srv.ClearSessions()
+			h.srv.SetSignInBehavior(tc.signInBehavior)
+
+			r4 := h.newRunner(t, nil)
+			res4, err4 := r4.Run(t.Context())
+			if !errors.Is(err4, tc.wantErr) {
+				t.Fatalf("post-recovery Run error = %v, want %v", err4, tc.wantErr)
+			}
+			if res4.Outcome != OutcomeFailed {
+				t.Fatalf("post-recovery Outcome = %q, want %q", res4.Outcome, OutcomeFailed)
+			}
+			if h.alerts.Count() != 2 {
+				t.Fatalf("alertCount = %d after recovery + new failure, want 2", h.alerts.Count())
+			}
+		})
+	}
+}
+
+// Acceptance Row 5: Service accepts a refresh and rejects generic 200 OK.
+func TestAcceptance_ServiceAcceptsRefreshAndRejectsGeneric200(t *testing.T) {
+	t.Parallel()
+
+	t.Run("AcceptedWhileAccountsUpdating", func(t *testing.T) {
+		t.Parallel()
+
+		h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		h.srv.SetRefreshBehavior(refreshUpdating200)
+
+		r := h.newRunner(t, nil)
+		res, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("Run error: %v", err)
+		}
+		if res.Outcome != OutcomeAcknowledged || res.AckSummary != "updating" {
+			t.Fatalf("Run result = %+v, want OutcomeAcknowledged with AckSummary=%q", res, "updating")
+		}
+		rec, loadErr := h.store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if rec == nil || rec.Status != state.StatusAcknowledged {
+			t.Fatalf("persisted RefreshRecord = %+v, want StatusAcknowledged", rec)
+		}
+	})
+
+	t.Run("GenericHTTP200Rejected", func(t *testing.T) {
+		t.Parallel()
+
+		h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		h.srv.SetRefreshBehavior(refreshGeneric200HTML)
+
+		r := h.newRunner(t, nil)
+		res, err := r.Run(t.Context())
+		if !errors.Is(err, mfclient.ErrUnacknowledgedRefresh) || !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("Run error = %v, want ErrUnacknowledgedRefresh wrapped with ErrOutcomeUnknown", err)
+		}
+		if res.Outcome != OutcomeBlockedUnknown {
+			t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeBlockedUnknown)
+		}
+		rec, loadErr := h.store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if rec == nil || rec.Status != state.StatusOutcomeUnknown {
+			t.Fatalf("persisted RefreshRecord = %+v, want StatusOutcomeUnknown (not acknowledged)", rec)
+		}
+	})
+}
+
+// Acceptance Row 6: Connection drops after submission, or the NAS restarts mid-request.
+func TestAcceptance_ConnectionDropOrRestartMidRequest(t *testing.T) {
+	t.Parallel()
+
+	t.Run("ConnectionDropAfterSubmission", func(t *testing.T) {
+		t.Parallel()
+
+		h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		h.srv.SetRefreshBehavior(refreshHijackDrop)
+
+		r1 := h.newRunner(t, nil)
+		res1, err1 := r1.Run(t.Context())
+		if !errors.Is(err1, ErrOutcomeUnknown) || !errors.Is(err1, mfclient.ErrTransportInterrupted) {
+			t.Fatalf("1st Run error = %v, want ErrOutcomeUnknown and ErrTransportInterrupted", err1)
+		}
+		if res1.Outcome != OutcomeBlockedUnknown {
+			t.Fatalf("1st Outcome = %q, want %q", res1.Outcome, OutcomeBlockedUnknown)
+		}
+
+		rec, loadErr := h.store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if rec == nil || rec.Status != state.StatusOutcomeUnknown {
+			t.Fatalf("persisted RefreshRecord = %+v, want StatusOutcomeUnknown", rec)
+		}
+		if h.alerts.Count() != 1 {
+			t.Fatalf("alertCount = %d, want 1", h.alerts.Count())
+		}
+
+		// Second run on the same Tokyo date refuses to resend and suppresses duplicate alert.
+		h.clk.Advance(10 * time.Minute)
+		h.srv.SetRefreshBehavior(refreshAccepted202)
+		r2 := h.newRunner(t, nil)
+		res2, err2 := r2.Run(t.Context())
+		if !errors.Is(err2, ErrOutcomeUnknown) {
+			t.Fatalf("2nd Run error = %v, want ErrOutcomeUnknown", err2)
+		}
+		if res2.Outcome != OutcomeBlockedUnknown {
+			t.Fatalf("2nd Outcome = %q, want %q", res2.Outcome, OutcomeBlockedUnknown)
+		}
+		h.srv.mu.Lock()
+		refreshes := h.srv.refreshCalls
+		h.srv.mu.Unlock()
+		if refreshes != 1 {
+			t.Fatalf("refreshCalls = %d, want 1 (no resend after outcome_unknown)", refreshes)
+		}
+		if h.alerts.Count() != 1 {
+			t.Fatalf("alertCount = %d after 2nd run, want 1 (suppressed)", h.alerts.Count())
+		}
+	})
+
+	t.Run("RestartMidRequest", func(t *testing.T) {
+		t.Parallel()
+
+		h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		today := clock.TokyoDate(h.clk.Now())
+		if err := h.store.SaveRefreshRecord(state.RefreshRecord{
+			TokyoDate:   today,
+			Status:      state.StatusInFlight,
+			AttemptedAt: h.clk.Now().Add(-time.Minute),
+		}); err != nil {
+			t.Fatalf("seed in_flight record: %v", err)
+		}
+
+		r := h.newRunner(t, nil)
+		res, err := r.Run(t.Context())
+		if !errors.Is(err, ErrOutcomeUnknown) {
+			t.Fatalf("Run error = %v, want ErrOutcomeUnknown", err)
+		}
+		if res.Outcome != OutcomeBlockedUnknown {
+			t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeBlockedUnknown)
+		}
+
+		rec, loadErr := h.store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if rec == nil || rec.Status != state.StatusOutcomeUnknown {
+			t.Fatalf("persisted RefreshRecord = %+v, want StatusOutcomeUnknown", rec)
+		}
+		if h.alerts.Count() != 1 {
+			t.Fatalf("alertCount = %d, want 1", h.alerts.Count())
+		}
+		h.srv.mu.Lock()
+		refreshes := h.srv.refreshCalls
+		h.srv.mu.Unlock()
+		if refreshes != 0 {
+			t.Fatalf("refreshCalls = %d, want 0", refreshes)
+		}
+	})
+}
+
+// Acceptance Row 7: Two cron processes overlap.
+func TestAcceptance_OverlappingCronProcessesAndSameDaySkip(t *testing.T) {
+	t.Parallel()
+
+	h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	entered := make(chan struct{}, 1)
+	release := make(chan struct{})
+
+	h.srv.mu.Lock()
+	h.srv.refreshEntered = entered
+	h.srv.refreshRelease = release
+	h.srv.mu.Unlock()
+
+	const seedVal = "saved-cookie-concurrency"
+	h.srv.SetValidSession(seedVal)
+	seedCookie(t, h, seedVal)
+
+	type runOut struct {
+		res Result
+		err error
+	}
+	r1Done := make(chan runOut, 1)
+	r1 := h.newRunner(t, nil)
+	go func() {
+		res, err := r1.Run(t.Context())
+		r1Done <- runOut{res: res, err: err}
+	}()
+
+	<-entered
+
+	// Concurrent Runner 2 exits cleanly with OutcomeSkippedLocked and sends 0 HTTP requests.
+	h.srv.mu.Lock()
+	reqsBeforeR2 := h.srv.totalRequests
+	h.srv.mu.Unlock()
+
+	r2 := h.newRunner(t, nil)
+	res2, err2 := r2.Run(t.Context())
+	if err2 != nil {
+		t.Fatalf("Runner 2 unexpected error: %v", err2)
+	}
+	if res2.Outcome != OutcomeSkippedLocked {
+		t.Fatalf("Runner 2 Outcome = %q, want %q", res2.Outcome, OutcomeSkippedLocked)
+	}
+	h.srv.mu.Lock()
+	reqsAfterR2 := h.srv.totalRequests
+	h.srv.mu.Unlock()
+	if reqsAfterR2 != reqsBeforeR2 {
+		t.Fatalf("Runner 2 made %d HTTP requests while locked, want 0", reqsAfterR2-reqsBeforeR2)
+	}
+
+	// Release Runner 1 -> succeeds.
+	close(release)
+	out1 := <-r1Done
+	if out1.err != nil {
+		t.Fatalf("Runner 1 unexpected error: %v", out1.err)
+	}
+	if out1.res.Outcome != OutcomeAcknowledged {
+		t.Fatalf("Runner 1 Outcome = %q, want %q", out1.res.Outcome, OutcomeAcknowledged)
+	}
+	h.srv.mu.Lock()
+	refreshesAfterR1 := h.srv.refreshCalls
+	h.srv.mu.Unlock()
+	if refreshesAfterR1 != 1 {
+		t.Fatalf("refreshCalls after Runner 1 = %d, want 1", refreshesAfterR1)
+	}
+
+	// Runner 3 on the same Tokyo date skips.
+	h.clk.Advance(time.Hour)
+	r3 := h.newRunner(t, nil)
+	res3, err3 := r3.Run(t.Context())
+	if err3 != nil {
+		t.Fatalf("Runner 3 unexpected error: %v", err3)
+	}
+	if res3.Outcome != OutcomeSkippedAlreadyAcknowledged {
+		t.Fatalf("Runner 3 Outcome = %q, want %q", res3.Outcome, OutcomeSkippedAlreadyAcknowledged)
+	}
+	h.srv.mu.Lock()
+	refreshesAfterR3 := h.srv.refreshCalls
+	h.srv.mu.Unlock()
+	if refreshesAfterR3 != 1 {
+		t.Fatalf("refreshCalls after Runner 3 = %d, want 1", refreshesAfterR3)
+	}
+
+	// Next Tokyo date: Runner 4 submits.
+	h.clk.Advance(24 * time.Hour)
+	h.srv.mu.Lock()
+	h.srv.refreshEntered = nil
+	h.srv.refreshRelease = nil
+	h.srv.mu.Unlock()
+
+	r4 := h.newRunner(t, nil)
+	res4, err4 := r4.Run(t.Context())
+	if err4 != nil {
+		t.Fatalf("Runner 4 unexpected error: %v", err4)
+	}
+	if res4.Outcome != OutcomeAcknowledged {
+		t.Fatalf("Runner 4 Outcome = %q, want %q", res4.Outcome, OutcomeAcknowledged)
+	}
+	h.srv.mu.Lock()
+	refreshesAfterR4 := h.srv.refreshCalls
+	h.srv.mu.Unlock()
+	if refreshesAfterR4 != 2 {
+		t.Fatalf("refreshCalls after Runner 4 = %d, want 2", refreshesAfterR4)
+	}
+}
+
+// Acceptance Row 8: Error response echoes credentials & interrupted cookie write.
+func TestAcceptance_CredentialEchoRedactionAndInterruptedCookieWrite(t *testing.T) {
+	t.Parallel()
+
+	t.Run("CredentialEchoRedaction", func(t *testing.T) {
+		t.Parallel()
+
+		start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+		h := newAcceptanceHarness(t, start)
+		const sessionSecret = "mf-secret-session-cookie-554433"
+		h.srv.mu.Lock()
+		h.srv.nextSignInCookie = sessionSecret
+		h.srv.mu.Unlock()
+		h.srv.SetRefreshBehavior(refreshEchoSecrets500)
+
+		totpCode, err := totp.Generate(testTOTPSeed, start)
+		if err != nil {
+			t.Fatalf("totp.Generate: %v", err)
+		}
+
+		r := h.newRunner(t, nil)
+		res, runErr := r.Run(t.Context())
+		if runErr == nil {
+			t.Fatal("expected error from 500 echo response, got nil")
+		}
+		if res.Outcome != OutcomeBlockedUnknown {
+			t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeBlockedUnknown)
+		}
+
+		h.srv.mu.Lock()
+		issuedCookie := h.srv.lastIssuedCookie
+		h.srv.mu.Unlock()
+		if issuedCookie == "" {
+			t.Fatal("expected server to issue a session cookie during sign-in")
+		}
+
+		// Also exercise the wired slog redaction handler and DedupNotifier directly with echoed header/body text.
+		echoed := fmt.Sprintf("Set-Cookie: %s=%s\npassword=%s seed=%s totp=%s cookie=%s",
+			cookieName, issuedCookie, testPassword, testTOTPSeed, totpCode, issuedCookie)
+		h.logger.ErrorContext(t.Context(), "refresh failed",
+			slog.Any("error", h.scrubber.ScrubError(fmt.Errorf("%w: %s", runErr, echoed))),
+			slog.String("server_echo", echoed),
+		)
+
+		secrets := []string{
+			testPassword,
+			testTOTPSeed,
+			totpCode,
+			issuedCookie,
+			sessionSecret,
+		}
+
+		assertNoSecrets := func(label, haystack string) {
+			t.Helper()
+			for _, secret := range secrets {
+				if strings.Contains(haystack, secret) {
+					t.Fatalf("%s leaked secret %q in %q", label, secret, haystack)
+				}
+			}
+		}
+
+		assertNoSecrets("err.Error()", runErr.Error())
+		assertNoSecrets("slog output", h.logBuf.String())
+
+		for i, a := range h.alerts.Alerts() {
+			assertNoSecrets(fmt.Sprintf("alert[%d].Key", i), a.Key)
+			assertNoSecrets(fmt.Sprintf("alert[%d].Severity", i), a.Severity)
+			assertNoSecrets(fmt.Sprintf("alert[%d].Title", i), a.Title)
+			assertNoSecrets(fmt.Sprintf("alert[%d].Message", i), a.Message)
+			assertNoSecrets(fmt.Sprintf("alert[%d].Action", i), a.Action)
+		}
+
+		refreshBytes, err := os.ReadFile(filepath.Join(h.dir, "refresh-state.json"))
+		if err != nil {
+			t.Fatalf("read refresh-state.json: %v", err)
+		}
+		assertNoSecrets("refresh-state.json", string(refreshBytes))
+
+		alertBytes, err := os.ReadFile(filepath.Join(h.dir, "alert-state.json"))
+		if err != nil {
+			t.Fatalf("read alert-state.json: %v", err)
+		}
+		assertNoSecrets("alert-state.json", string(alertBytes))
+	})
+
+	t.Run("InterruptedCookieWrite", func(t *testing.T) {
+		t.Parallel()
+
+		h := newAcceptanceHarness(t, time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		const origCookie = "original-cookie-value"
+		const rotatedCookie = "rotated-cookie-should-not-commit"
+
+		h.srv.SetValidSession(origCookie)
+		h.srv.SetRotateCookieOnRefresh(rotatedCookie)
+		seedCookie(t, h, origCookie)
+
+		cookiesPath := h.store.Cookies().Path()
+		infoBefore, err := os.Stat(cookiesPath)
+		if err != nil {
+			t.Fatalf("stat initial cookies.json: %v", err)
+		}
+		if infoBefore.Mode().Perm() != state.FileMode {
+			t.Fatalf("initial cookies.json perm = %04o, want %04o", infoBefore.Mode().Perm(), state.FileMode)
+		}
+
+		hookErr := errors.New("simulated crash before cookie rename")
+		hookStore := state.NewStoreWithHooks(h.dir, &state.WriteHooks{
+			BeforeRename: func(_, targetPath string) error {
+				if filepath.Base(targetPath) == "cookies.json" {
+					return hookErr
+				}
+				return nil
+			},
+		})
+
+		r := h.newRunner(t, hookStore)
+		res, runErr := r.Run(t.Context())
+		if !errors.Is(runErr, hookErr) {
+			t.Fatalf("Run error = %v, want %v", runErr, hookErr)
+		}
+		if res.Outcome != OutcomeFailed {
+			t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeFailed)
+		}
+
+		// Original cookies.json remains intact, readable, and 0600, with no leftover .tmp-* files.
+		infoAfter, err := os.Stat(cookiesPath)
+		if err != nil {
+			t.Fatalf("stat cookies.json after interrupted save: %v", err)
+		}
+		if infoAfter.Mode().Perm() != state.FileMode {
+			t.Fatalf("cookies.json perm after interrupted save = %04o, want %04o", infoAfter.Mode().Perm(), state.FileMode)
+		}
+
+		loaded, err := h.store.Cookies().Load()
+		if err != nil {
+			t.Fatalf("Cookies().Load after interrupted save: %v", err)
+		}
+		if len(loaded) != 1 || loaded[0].Value != origCookie {
+			t.Fatalf("loaded cookies after interrupted save = %+v, want original %q", loaded, origCookie)
+		}
+
+		entries, err := os.ReadDir(h.dir)
+		if err != nil {
+			t.Fatalf("ReadDir: %v", err)
+		}
+		for _, entry := range entries {
+			if strings.Contains(entry.Name(), ".tmp-") {
+				t.Fatalf("leftover temp file found in state dir: %s", entry.Name())
+			}
+		}
+	})
+}

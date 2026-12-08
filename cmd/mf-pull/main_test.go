@@ -1,0 +1,582 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"mf-pull/internal/clock"
+	"mf-pull/internal/runner"
+	"mf-pull/internal/state"
+	"mf-pull/internal/totp"
+)
+
+const (
+	testEmail    = "cli-test@example.com"
+	testPassword = "cli-super-secret-password-1234"
+	testTOTPSeed = "JBSWY3DPEHPK3PXP"
+	testCookie   = "mf-session-secret-cookie-value-9876"
+)
+
+type fakeMFServer struct {
+	server       *httptest.Server
+	expectedTOTP string
+	rejectCreds  bool
+	refreshCalls atomic.Int32
+	signInCalls  atomic.Int32
+	webhookCalls atomic.Int32
+}
+
+func newFakeMFServer(t *testing.T, expectedTOTP string, rejectCreds bool) *fakeMFServer {
+	t.Helper()
+
+	f := &fakeMFServer{
+		expectedTOTP: expectedTOTP,
+		rejectCreds:  rejectCreds,
+	}
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /accounts", func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie("mf_session")
+		if err != nil || c.Value != testCookie {
+			http.Redirect(w, r, "/sign_in", http.StatusFound)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><head><meta name="csrf-token" content="csrf-acct-1"></head><body data-mf-authenticated="true"><div id="accounts_summary">OK</div></body></html>`))
+	})
+
+	mux.HandleFunc("GET /sign_in", func(w http.ResponseWriter, _ *http.Request) {
+		f.signInCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><body data-mf-page="sign_in">
+			<form action="/sign_in/password" method="post">
+				<input type="hidden" name="authenticity_token" value="csrf-login-1">
+				<input type="email" name="mfid_user[email]">
+				<input type="password" name="mfid_user[password]">
+			</form>
+		</body></html>`))
+	})
+
+	mux.HandleFunc("POST /sign_in/password", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		if f.rejectCreds ||
+			r.FormValue("mfid_user[email]") != testEmail ||
+			r.FormValue("mfid_user[password]") != testPassword {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`<html><body data-mf-page="sign_in"><div data-mf-error="true">Invalid credentials</div></body></html>`))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`<html><body data-mf-page="totp">
+			<form action="/sign_in/totp" method="post">
+				<input type="hidden" name="authenticity_token" value="csrf-totp-1">
+				<input type="text" name="otp_attempt">
+			</form>
+		</body></html>`))
+	})
+
+	mux.HandleFunc("POST /sign_in/totp", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, "bad form", http.StatusBadRequest)
+			return
+		}
+		if r.FormValue("otp_attempt") != f.expectedTOTP {
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`<html><body data-mf-page="totp"><div data-mf-error="true">Invalid TOTP</div></body></html>`))
+			return
+		}
+		http.SetCookie(w, &http.Cookie{
+			Name:     "mf_session",
+			Value:    testCookie,
+			Path:     "/",
+			HttpOnly: true,
+			Secure:   true,
+		})
+		http.Redirect(w, r, "/accounts", http.StatusFound)
+	})
+
+	mux.HandleFunc("POST /accounts/refresh_all", func(w http.ResponseWriter, r *http.Request) {
+		c, err := r.Cookie("mf_session")
+		if err != nil || c.Value != testCookie {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		if r.Header.Get("X-CSRF-Token") == "" {
+			http.Error(w, "missing csrf", http.StatusForbidden)
+			return
+		}
+		f.refreshCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte(`{"status":"queued","accounts_updating":true}`))
+	})
+
+	mux.HandleFunc("POST /webhook", func(w http.ResponseWriter, _ *http.Request) {
+		f.webhookCalls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	f.server = httptest.NewTLSServer(mux)
+	t.Cleanup(f.server.Close)
+	return f
+}
+
+func TestStatusEmptyAndPopulated(t *testing.T) {
+	fixedTime := time.Date(2026, 5, 10, 14, 0, 0, 0, time.UTC) // 2026-05-10 23:00 JST
+	clk := clock.NewFixed(fixedTime)
+
+	t.Run("empty state directory", func(t *testing.T) {
+		stateDir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+
+		code := runWithOptions(t.Context(), []string{"status", "-state-dir", stateDir}, runOptions{
+			stdout: &stdout,
+			stderr: &stderr,
+			clock:  clk,
+		})
+		if code != exitSuccess {
+			t.Fatalf("status exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+
+		var got statusOutput
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("decode status output: %v; output=%s", err, stdout.String())
+		}
+		if got.TokyoDate != "2026-05-10" {
+			t.Errorf("tokyo_date = %q, want %q", got.TokyoDate, "2026-05-10")
+		}
+		if got.RefreshRecord != nil {
+			t.Errorf("refresh_record = %+v, want nil", got.RefreshRecord)
+		}
+		if got.AlertState.Active {
+			t.Errorf("alert_state.active = true, want false")
+		}
+	})
+
+	t.Run("populated state directory hides cookies and secrets", func(t *testing.T) {
+		stateDir := t.TempDir()
+		store := state.NewStore(stateDir)
+
+		t.Setenv("MF_EMAIL", testEmail)
+		t.Setenv("MF_PASSWORD", testPassword)
+		t.Setenv("MF_TOTP_SEED", testTOTPSeed)
+
+		ackAt := fixedTime.Add(5 * time.Second)
+		if err := store.SaveRefreshRecord(state.RefreshRecord{
+			TokyoDate:      "2026-05-10",
+			Status:         state.StatusAcknowledged,
+			AttemptedAt:    fixedTime,
+			AcknowledgedAt: &ackAt,
+			AckSummary:     "queued",
+		}); err != nil {
+			t.Fatalf("SaveRefreshRecord: %v", err)
+		}
+		if err := store.SaveAlertState(state.AlertState{
+			Active:          true,
+			Key:             "auth_failed",
+			FirstAlertAt:    fixedTime,
+			LastAlertAt:     fixedTime,
+			SuppressedCount: 2,
+		}); err != nil {
+			t.Fatalf("SaveAlertState: %v", err)
+		}
+		if err := store.Cookies().Save([]state.StoredCookie{
+			{Name: "mf_session", Value: testCookie, Domain: "moneyforward.com", Path: "/"},
+		}); err != nil {
+			t.Fatalf("Cookies().Save: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithOptions(t.Context(), []string{"status", "-state-dir", stateDir}, runOptions{
+			stdout: &stdout,
+			stderr: &stderr,
+			clock:  clk,
+		})
+		if code != exitSuccess {
+			t.Fatalf("status exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+
+		var got statusOutput
+		if err := json.Unmarshal(stdout.Bytes(), &got); err != nil {
+			t.Fatalf("decode status output: %v", err)
+		}
+		if got.TokyoDate != "2026-05-10" {
+			t.Errorf("tokyo_date = %q, want %q", got.TokyoDate, "2026-05-10")
+		}
+		if got.RefreshRecord == nil || got.RefreshRecord.Status != state.StatusAcknowledged {
+			t.Fatalf("refresh_record = %+v, want acknowledged", got.RefreshRecord)
+		}
+		if got.RefreshRecord.AckSummary != "queued" {
+			t.Errorf("ack_summary = %q, want %q", got.RefreshRecord.AckSummary, "queued")
+		}
+		if !got.AlertState.Active || got.AlertState.Key != "auth_failed" || got.AlertState.SuppressedCount != 2 {
+			t.Errorf("alert_state = %+v, unexpected values", got.AlertState)
+		}
+
+		combined := stdout.String() + stderr.String()
+		for _, secret := range []string{testCookie, testPassword, testTOTPSeed, "mf_session"} {
+			if strings.Contains(combined, secret) {
+				t.Errorf("status output unexpectedly contained sensitive string %q", secret)
+			}
+		}
+	})
+}
+
+func TestImportSession(t *testing.T) {
+	wantCookies := []state.StoredCookie{
+		{
+			Name:     "mf_session",
+			Value:    testCookie,
+			Path:     "/",
+			Domain:   "moneyforward.com",
+			Secure:   true,
+			HttpOnly: true,
+		},
+	}
+	validJSON, err := json.Marshal(wantCookies)
+	if err != nil {
+		t.Fatalf("marshal cookies: %v", err)
+	}
+
+	t.Run("from file", func(t *testing.T) {
+		stateDir := t.TempDir()
+		importPath := filepath.Join(t.TempDir(), "input.json")
+		if writeErr := os.WriteFile(importPath, validJSON, 0o600); writeErr != nil {
+			t.Fatalf("write input file: %v", writeErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir, "-file", importPath},
+			strings.NewReader(""),
+			&stdout,
+			&stderr,
+		)
+		if code != exitSuccess {
+			t.Fatalf("import-session exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+
+		cookiePath := filepath.Join(stateDir, "cookies.json")
+		info, statErr := os.Stat(cookiePath)
+		if statErr != nil {
+			t.Fatalf("stat cookies.json: %v", statErr)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("cookies.json mode = %04o, want 0600", info.Mode().Perm())
+		}
+
+		loaded, loadErr := state.NewStore(stateDir).Cookies().Load()
+		if loadErr != nil {
+			t.Fatalf("Cookies().Load: %v", loadErr)
+		}
+		if !slices.Equal(loaded, wantCookies) {
+			t.Errorf("loaded cookies mismatch: got %d, want %d", len(loaded), len(wantCookies))
+		}
+		if strings.Contains(stdout.String()+stderr.String(), testCookie) {
+			t.Errorf("output unexpectedly contained cookie value")
+		}
+	})
+
+	t.Run("from stdin", func(t *testing.T) {
+		stateDir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir, "-file", "-"},
+			bytes.NewReader(validJSON),
+			&stdout,
+			&stderr,
+		)
+		if code != exitSuccess {
+			t.Fatalf("import-session stdin exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+
+		cookiePath := filepath.Join(stateDir, "cookies.json")
+		info, statErr := os.Stat(cookiePath)
+		if statErr != nil {
+			t.Fatalf("stat cookies.json: %v", statErr)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Errorf("cookies.json mode = %04o, want 0600", info.Mode().Perm())
+		}
+
+		loaded, loadErr := state.NewStore(stateDir).Cookies().Load()
+		if loadErr != nil {
+			t.Fatalf("Cookies().Load: %v", loadErr)
+		}
+		if !slices.Equal(loaded, wantCookies) {
+			t.Errorf("loaded cookies mismatch: got %d, want %d", len(loaded), len(wantCookies))
+		}
+	})
+
+	t.Run("invalid JSON returns exit code 1", func(t *testing.T) {
+		stateDir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir},
+			strings.NewReader("{not valid json"),
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Fatalf("import-session invalid JSON exit code = %d, want %d", code, exitRuntime)
+		}
+		if _, statErr := os.Stat(filepath.Join(stateDir, "cookies.json")); !os.IsNotExist(statErr) {
+			t.Errorf("cookies.json should not be created on invalid JSON")
+		}
+	})
+
+	t.Run("empty cookie name returns exit code 1", func(t *testing.T) {
+		stateDir := t.TempDir()
+		var stdout, stderr bytes.Buffer
+
+		code := runWithIO(
+			t.Context(),
+			[]string{"import-session", "-state-dir", stateDir},
+			strings.NewReader(`[{"name":"","value":"abc"}]`),
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Fatalf("import-session empty cookie name exit code = %d, want %d", code, exitRuntime)
+		}
+	})
+}
+
+func TestCheckLoginAndRefreshTLSServer(t *testing.T) {
+	fixedTime := time.Date(2026, 6, 1, 13, 30, 0, 0, time.UTC) // 2026-06-01 22:30 JST
+	clk := clock.NewFixed(fixedTime)
+	expectedTOTP, err := totp.Generate(testTOTPSeed, fixedTime)
+	if err != nil {
+		t.Fatalf("totp.Generate: %v", err)
+	}
+
+	t.Run("check-login succeeds and does not submit refresh", func(t *testing.T) {
+		srv := newFakeMFServer(t, expectedTOTP, false)
+		stateDir := t.TempDir()
+
+		t.Setenv("MF_EMAIL", testEmail)
+		t.Setenv("MF_PASSWORD", testPassword)
+		t.Setenv("MF_TOTP_SEED", testTOTPSeed)
+
+		var stdout, stderr bytes.Buffer
+		code := runWithOptions(
+			t.Context(),
+			[]string{"check-login", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout,
+				stderr:     &stderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if code != exitSuccess {
+			t.Fatalf("check-login exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+		if srv.signInCalls.Load() != 1 {
+			t.Errorf("signInCalls = %d, want 1", srv.signInCalls.Load())
+		}
+		if srv.refreshCalls.Load() != 0 {
+			t.Errorf("refreshCalls = %d, want 0", srv.refreshCalls.Load())
+		}
+
+		loaded, loadErr := state.NewStore(stateDir).Cookies().Load()
+		if loadErr != nil {
+			t.Fatalf("Cookies().Load: %v", loadErr)
+		}
+		if len(loaded) == 0 {
+			t.Fatalf("expected persisted session cookies after check-login")
+		}
+	})
+
+	t.Run("refresh succeeds then skips same-day duplicate", func(t *testing.T) {
+		srv := newFakeMFServer(t, expectedTOTP, false)
+		stateDir := t.TempDir()
+
+		t.Setenv("MF_EMAIL", testEmail)
+		t.Setenv("MF_PASSWORD", testPassword)
+		t.Setenv("MF_TOTP_SEED", testTOTPSeed)
+
+		// First run via default subcommand (args start with '-')
+		var stdout1, stderr1 bytes.Buffer
+		code1 := runWithOptions(
+			t.Context(),
+			[]string{"-state-dir", stateDir, "-base-url", srv.server.URL},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout1,
+				stderr:     &stderr1,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if code1 != exitSuccess {
+			t.Fatalf("first refresh exit code = %d, want %d; stderr=%s", code1, exitSuccess, stderr1.String())
+		}
+
+		var out1 refreshOutput
+		if decErr := json.Unmarshal(stdout1.Bytes(), &out1); decErr != nil {
+			t.Fatalf("decode refresh output: %v; output=%s", decErr, stdout1.String())
+		}
+		if out1.TokyoDate != "2026-06-01" {
+			t.Errorf("tokyo_date = %q, want %q", out1.TokyoDate, "2026-06-01")
+		}
+		if out1.Outcome != runner.OutcomeAcknowledged {
+			t.Errorf("outcome = %q, want %q", out1.Outcome, runner.OutcomeAcknowledged)
+		}
+		if !out1.Reauthenticated {
+			t.Errorf("reauthenticated = false, want true")
+		}
+		if out1.AckSummary != "queued" {
+			t.Errorf("ack_summary = %q, want %q", out1.AckSummary, "queued")
+		}
+		if srv.refreshCalls.Load() != 1 {
+			t.Errorf("refreshCalls after first run = %d, want 1", srv.refreshCalls.Load())
+		}
+
+		// Second run on the same Tokyo date should skip without HTTP refresh.
+		var stdout2, stderr2 bytes.Buffer
+		code2 := runWithOptions(
+			t.Context(),
+			[]string{"refresh", "-state-dir", stateDir, "-base-url", srv.server.URL},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout2,
+				stderr:     &stderr2,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if code2 != exitSuccess {
+			t.Fatalf("second refresh exit code = %d, want %d; stderr=%s", code2, exitSuccess, stderr2.String())
+		}
+
+		var out2 refreshOutput
+		if decErr := json.Unmarshal(stdout2.Bytes(), &out2); decErr != nil {
+			t.Fatalf("decode second refresh output: %v", decErr)
+		}
+		if out2.Outcome != runner.OutcomeSkippedAlreadyAcknowledged {
+			t.Errorf("second outcome = %q, want %q", out2.Outcome, runner.OutcomeSkippedAlreadyAcknowledged)
+		}
+		if srv.refreshCalls.Load() != 1 {
+			t.Errorf("refreshCalls after duplicate run = %d, want 1", srv.refreshCalls.Load())
+		}
+	})
+
+	t.Run("rejected credentials returns exit code 1 and scrubs secrets", func(t *testing.T) {
+		srv := newFakeMFServer(t, expectedTOTP, true)
+		stateDir := t.TempDir()
+		secretsDir := t.TempDir()
+
+		if err := os.WriteFile(filepath.Join(secretsDir, "email"), []byte(testEmail), 0o600); err != nil {
+			t.Fatalf("write email secret: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(secretsDir, "password"), []byte(testPassword), 0o600); err != nil {
+			t.Fatalf("write password secret: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(secretsDir, "totp_seed"), []byte(testTOTPSeed), 0o600); err != nil {
+			t.Fatalf("write totp_seed secret: %v", err)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := runWithOptions(
+			t.Context(),
+			[]string{
+				"refresh",
+				"-state-dir", stateDir,
+				"-secrets-dir", secretsDir,
+				"-base-url", srv.server.URL,
+				"-webhook-url", srv.server.URL + "/webhook",
+			},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout,
+				stderr:     &stderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if code != exitRuntime {
+			t.Fatalf("refresh rejected creds exit code = %d, want %d", code, exitRuntime)
+		}
+		if srv.webhookCalls.Load() != 1 {
+			t.Errorf("webhookCalls = %d, want 1", srv.webhookCalls.Load())
+		}
+		if srv.refreshCalls.Load() != 0 {
+			t.Errorf("refreshCalls = %d, want 0", srv.refreshCalls.Load())
+		}
+
+		combined := stdout.String() + stderr.String()
+		for _, secret := range []string{testPassword, testTOTPSeed} {
+			if strings.Contains(combined, secret) {
+				t.Errorf("logs/output unexpectedly contained secret")
+			}
+		}
+
+		// check-login should also return exit code 1 when credentials are rejected.
+		stdout.Reset()
+		stderr.Reset()
+		checkCode := runWithOptions(
+			t.Context(),
+			[]string{
+				"check-login",
+				"-state-dir", stateDir,
+				"-secrets-dir", secretsDir,
+				"-base-url", srv.server.URL,
+			},
+			runOptions{
+				stdin:      strings.NewReader(""),
+				stdout:     &stdout,
+				stderr:     &stderr,
+				httpClient: srv.server.Client(),
+				clock:      clk,
+			},
+		)
+		if checkCode != exitRuntime {
+			t.Fatalf("check-login rejected creds exit code = %d, want %d", checkCode, exitRuntime)
+		}
+	})
+}
+
+func TestCLIUsageAndFlagErrors(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+	}{
+		{name: "unknown subcommand", args: []string{"unknown-subcommand"}},
+		{name: "invalid flag on default subcommand", args: []string{"-nonexistent-flag"}},
+		{name: "invalid flag on status", args: []string{"status", "-nonexistent-flag"}},
+		{name: "unexpected positional arg", args: []string{"status", "extra-arg"}},
+		{name: "non-positive timeout", args: []string{"status", "-timeout", "0s"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			code := run(t.Context(), tc.args, &stdout, &stderr)
+			if code != exitUsage {
+				t.Errorf("run(%v) exit code = %d, want %d; stderr=%s", tc.args, code, exitUsage, stderr.String())
+			}
+			if stderr.Len() == 0 {
+				t.Errorf("expected usage/error output on stderr for %v", tc.args)
+			}
+		})
+	}
+}

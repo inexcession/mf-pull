@@ -1,0 +1,376 @@
+package state
+
+import (
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestEnsureDir(t *testing.T) {
+	t.Parallel()
+
+	base := t.TempDir()
+	dir := filepath.Join(base, "nested", "state")
+
+	if err := EnsureDir(dir); err != nil {
+		t.Fatalf("EnsureDir(%q) unexpected error: %v", dir, err)
+	}
+
+	info, err := os.Stat(dir)
+	if err != nil {
+		t.Fatalf("os.Stat(%q): %v", dir, err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("%q is not a directory", dir)
+	}
+	if perm := info.Mode().Perm(); perm != DirMode {
+		t.Fatalf("dir perm = %04o, want %04o", perm, DirMode)
+	}
+
+	// Broaden permissions and verify EnsureDir tightens them back to 0700.
+	if chmodErr := os.Chmod(dir, 0o755); chmodErr != nil {
+		t.Fatalf("os.Chmod: %v", chmodErr)
+	}
+	if err = EnsureDir(dir); err != nil {
+		t.Fatalf("EnsureDir tighten permissions: %v", err)
+	}
+	info, err = os.Stat(dir)
+	if err != nil {
+		t.Fatalf("os.Stat after tighten: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != DirMode {
+		t.Fatalf("tightened dir perm = %04o, want %04o", perm, DirMode)
+	}
+
+	// Non-directory path should be rejected.
+	filePath := filepath.Join(base, "not-a-dir")
+	if writeErr := os.WriteFile(filePath, []byte("x"), FileMode); writeErr != nil {
+		t.Fatalf("os.WriteFile: %v", writeErr)
+	}
+	if err = EnsureDir(filePath); err == nil {
+		t.Fatalf("EnsureDir(%q) expected error for regular file", filePath)
+	}
+}
+
+func TestAtomicWriteFileNormalAndInterrupted(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "state")
+	store := NewCookieStore(dir)
+	target := store.Path()
+
+	initial := []StoredCookie{
+		{
+			Name:     "session_id",
+			Value:    "initial-value",
+			Path:     "/",
+			Domain:   "moneyforward.com",
+			Expires:  time.Date(2027, 1, 2, 3, 4, 5, 0, time.UTC),
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		},
+	}
+
+	if err := store.Save(initial); err != nil {
+		t.Fatalf("initial Save: %v", err)
+	}
+
+	info, err := os.Stat(target)
+	if err != nil {
+		t.Fatalf("stat target: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != FileMode {
+		t.Fatalf("initial file perm = %04o, want %04o", perm, FileMode)
+	}
+
+	originalBytes, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read initial target: %v", err)
+	}
+
+	sentinelErr := errors.New("simulated crash before rename")
+	var hookTmpPath string
+	failingStore := NewCookieStoreWithHooks(dir, &WriteHooks{
+		BeforeRename: func(tmpPath, targetPath string) error {
+			hookTmpPath = tmpPath
+			if targetPath != target {
+				t.Fatalf("BeforeRename targetPath = %q, want %q", targetPath, target)
+			}
+			tmpInfo, statErr := os.Stat(tmpPath)
+			if statErr != nil {
+				t.Fatalf("stat temp file in hook: %v", statErr)
+			}
+			if perm := tmpInfo.Mode().Perm(); perm != FileMode {
+				t.Fatalf("temp file perm = %04o, want %04o", perm, FileMode)
+			}
+			return sentinelErr
+		},
+	})
+
+	err = failingStore.Save([]StoredCookie{{Name: "session_id", Value: "corrupted-new"}})
+	if !errors.Is(err, sentinelErr) {
+		t.Fatalf("failing Save error = %v, want errors.Is(_, %v)", err, sentinelErr)
+	}
+	if hookTmpPath == "" {
+		t.Fatal("BeforeRename hook was not called")
+	}
+
+	// Original cookies.json must remain intact with old content and 0600 permissions.
+	afterBytes, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatalf("read target after failed save: %v", err)
+	}
+	if string(afterBytes) != string(originalBytes) {
+		t.Fatalf("target content changed after failed atomic write:\ngot:  %s\nwant: %s", afterBytes, originalBytes)
+	}
+	info, err = os.Stat(target)
+	if err != nil {
+		t.Fatalf("stat target after failed save: %v", err)
+	}
+	if perm := info.Mode().Perm(); perm != FileMode {
+		t.Fatalf("file perm after failed save = %04o, want %04o", perm, FileMode)
+	}
+
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load after failed save: %v", err)
+	}
+	if !reflect.DeepEqual(loaded, initial) {
+		t.Fatalf("loaded cookies = %+v, want %+v", loaded, initial)
+	}
+
+	// Verify no .tmp-* file remains in dir.
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir(%q): %v", dir, err)
+	}
+	for _, entry := range entries {
+		if strings.Contains(entry.Name(), ".tmp-") {
+			t.Fatalf("leftover temp file found: %s", entry.Name())
+		}
+	}
+}
+
+func TestCookieStoreLoadMissingEmptyAndInsecurePermissions(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	store := NewCookieStore(dir)
+
+	// Missing file returns (nil, nil).
+	loaded, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load missing file error = %v, want nil", err)
+	}
+	if loaded != nil {
+		t.Fatalf("Load missing file = %+v, want nil", loaded)
+	}
+
+	// Saving nil slice marshals as [] rather than null.
+	if err = store.Save(nil); err != nil {
+		t.Fatalf("Save(nil): %v", err)
+	}
+	raw, err := os.ReadFile(store.Path())
+	if err != nil {
+		t.Fatalf("ReadFile(%q): %v", store.Path(), err)
+	}
+	if strings.TrimSpace(string(raw)) != "[]" {
+		t.Fatalf("Save(nil) wrote %q, want \"[]\"", strings.TrimSpace(string(raw)))
+	}
+
+	// Reject 0644 permissions with ErrInsecureFilePermissions.
+	if err = os.Chmod(store.Path(), 0o644); err != nil {
+		t.Fatalf("Chmod(0644): %v", err)
+	}
+	_, err = store.Load()
+	if !errors.Is(err, ErrInsecureFilePermissions) {
+		t.Fatalf("Load(0644) error = %v, want ErrInsecureFilePermissions", err)
+	}
+}
+
+func TestTryAcquireLockOverlapAndConcurrency(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "lockstate")
+
+	lock1, err := TryAcquireLock(dir)
+	if err != nil {
+		t.Fatalf("TryAcquireLock(1): %v", err)
+	}
+
+	lock2, err := TryAcquireLock(dir)
+	if !errors.Is(err, ErrLocked) {
+		if lock2 != nil {
+			_ = lock2.Release()
+		}
+		_ = lock1.Release()
+		t.Fatalf("TryAcquireLock(2) error = %v, want ErrLocked", err)
+	}
+
+	if err = lock1.Release(); err != nil {
+		t.Fatalf("lock1.Release(): %v", err)
+	}
+	// Releasing again and releasing nil should be safe no-ops.
+	if err = lock1.Release(); err != nil {
+		t.Fatalf("second lock1.Release(): %v", err)
+	}
+	var nilLock *FileLock
+	if err = nilLock.Release(); err != nil {
+		t.Fatalf("nilLock.Release(): %v", err)
+	}
+
+	lock2, err = TryAcquireLock(dir)
+	if err != nil {
+		t.Fatalf("TryAcquireLock(after release): %v", err)
+	}
+	if err = lock2.Release(); err != nil {
+		t.Fatalf("lock2.Release(): %v", err)
+	}
+
+	// Concurrent goroutines racing to acquire the lock.
+	const workers = 12
+	var acquiredCount atomic.Int32
+	var lockedCount atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			l, acqErr := TryAcquireLock(dir)
+			if acqErr == nil {
+				acquiredCount.Add(1)
+				time.Sleep(25 * time.Millisecond)
+				if relErr := l.Release(); relErr != nil {
+					t.Errorf("concurrent Release(): %v", relErr)
+				}
+				return
+			}
+			if errors.Is(acqErr, ErrLocked) {
+				lockedCount.Add(1)
+				return
+			}
+			t.Errorf("unexpected concurrent TryAcquireLock error: %v", acqErr)
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+
+	if acquiredCount.Load() < 1 {
+		t.Fatalf("acquiredCount = %d, want >= 1", acquiredCount.Load())
+	}
+	if acquiredCount.Load()+lockedCount.Load() != workers {
+		t.Fatalf("acquired (%d) + locked (%d) != %d", acquiredCount.Load(), lockedCount.Load(), workers)
+	}
+
+	// Lock must be acquirable once all goroutines have finished.
+	finalLock, err := TryAcquireLock(dir)
+	if err != nil {
+		t.Fatalf("final TryAcquireLock: %v", err)
+	}
+	if err = finalLock.Release(); err != nil {
+		t.Fatalf("finalLock.Release(): %v", err)
+	}
+}
+
+func TestRefreshRecordAndAlertStateRoundtrips(t *testing.T) {
+	t.Parallel()
+
+	dir := filepath.Join(t.TempDir(), "records")
+	store := NewStore(dir)
+
+	if store.Dir() != dir {
+		t.Fatalf("store.Dir() = %q, want %q", store.Dir(), dir)
+	}
+	if store.Cookies().Path() != filepath.Join(dir, "cookies.json") {
+		t.Fatalf("store.Cookies().Path() = %q", store.Cookies().Path())
+	}
+
+	// Missing files return nil / zero values without error.
+	missingRec, err := store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord missing: %v", err)
+	}
+	if missingRec != nil {
+		t.Fatalf("LoadRefreshRecord missing = %+v, want nil", missingRec)
+	}
+
+	missingAlert, err := store.LoadAlertState()
+	if err != nil {
+		t.Fatalf("LoadAlertState missing: %v", err)
+	}
+	if missingAlert != (AlertState{}) {
+		t.Fatalf("LoadAlertState missing = %+v, want zero value", missingAlert)
+	}
+
+	// RefreshRecord roundtrip across statuses.
+	attemptedAt := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	ackAt := attemptedAt.Add(3 * time.Second)
+	wantRec := RefreshRecord{
+		TokyoDate:         "2026-12-08",
+		Status:            StatusAcknowledged,
+		AttemptedAt:       attemptedAt,
+		AcknowledgedAt:    &ackAt,
+		AckSummary:        "refreshed 3 accounts",
+		LastErrorCategory: "",
+	}
+	if err = store.SaveRefreshRecord(wantRec); err != nil {
+		t.Fatalf("SaveRefreshRecord: %v", err)
+	}
+	gotRec, err := store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord: %v", err)
+	}
+	if gotRec == nil || !reflect.DeepEqual(*gotRec, wantRec) {
+		t.Fatalf("LoadRefreshRecord = %+v, want %+v", gotRec, wantRec)
+	}
+
+	inFlightRec := RefreshRecord{
+		TokyoDate:         "2026-12-09",
+		Status:            StatusOutcomeUnknown,
+		AttemptedAt:       attemptedAt.Add(24 * time.Hour),
+		LastErrorCategory: "network_timeout",
+	}
+	if err = store.SaveRefreshRecord(inFlightRec); err != nil {
+		t.Fatalf("SaveRefreshRecord(outcome_unknown): %v", err)
+	}
+	gotRec, err = store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord(outcome_unknown): %v", err)
+	}
+	if gotRec == nil || !reflect.DeepEqual(*gotRec, inFlightRec) {
+		t.Fatalf("LoadRefreshRecord = %+v, want %+v", gotRec, inFlightRec)
+	}
+
+	// AlertState roundtrip.
+	firstAlert := time.Date(2026, 12, 8, 9, 30, 0, 0, time.UTC)
+	lastAlert := firstAlert.Add(2 * time.Hour)
+	wantAlert := AlertState{
+		Active:          true,
+		Key:             "auth_expired",
+		FirstAlertAt:    firstAlert,
+		LastAlertAt:     lastAlert,
+		SuppressedCount: 4,
+	}
+	if err = store.SaveAlertState(wantAlert); err != nil {
+		t.Fatalf("SaveAlertState: %v", err)
+	}
+	gotAlert, err := store.LoadAlertState()
+	if err != nil {
+		t.Fatalf("LoadAlertState: %v", err)
+	}
+	if !reflect.DeepEqual(gotAlert, wantAlert) {
+		t.Fatalf("LoadAlertState = %+v, want %+v", gotAlert, wantAlert)
+	}
+}

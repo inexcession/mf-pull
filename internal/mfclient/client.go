@@ -1,0 +1,533 @@
+// Package mfclient implements an HTTP client for Money Forward session checks,
+// authentication (password + TOTP), cookie tracking, and bulk refresh requests.
+package mfclient
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/cookiejar"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"time"
+
+	"mf-pull/internal/clock"
+	"mf-pull/internal/redact"
+	"mf-pull/internal/state"
+
+	"golang.org/x/net/publicsuffix"
+)
+
+const (
+	defaultHTTPTimeout   = 30 * time.Second
+	maxRedirects         = 10
+	maxResponseBodyBytes = 2 << 20 // 2 MiB
+)
+
+type ctxKeyInSignIn struct{}
+
+// Endpoints configures the URLs and paths used by Client.
+type Endpoints struct {
+	BaseURL            string
+	IDBaseURL          string
+	VerifyPath         string
+	SignInPath         string
+	PasswordSubmitPath string
+	TOTPSubmitPath     string
+	RefreshPath        string
+}
+
+// DefaultEndpoints returns the default production Money Forward endpoints.
+func DefaultEndpoints() Endpoints {
+	return Endpoints{
+		BaseURL:            "https://moneyforward.com",
+		IDBaseURL:          "https://id.moneyforward.com",
+		VerifyPath:         "/accounts",
+		SignInPath:         "/sign_in",
+		PasswordSubmitPath: "/sign_in/password",
+		TOTPSubmitPath:     "/sign_in/totp",
+		RefreshPath:        "/accounts/refresh_all",
+	}
+}
+
+// Config configures a new Client.
+type Config struct {
+	Endpoints      Endpoints
+	HTTPClient     *http.Client
+	Clock          clock.Clock
+	Scrubber       *redact.Scrubber
+	Logger         *slog.Logger
+	InitialCookies []state.StoredCookie
+}
+
+// Client interacts with Money Forward web endpoints with cookie persistence
+// and secret scrubbing.
+type Client struct {
+	endpoints  Endpoints
+	baseURL    *url.URL
+	idURL      *url.URL
+	httpClient *http.Client
+	jar        *trackedJar
+	clock      clock.Clock
+	scrubber   *redact.Scrubber
+	logger     *slog.Logger
+
+	csrfMu    sync.RWMutex
+	csrfToken string
+}
+
+// New constructs a validated Client from cfg.
+func New(cfg Config) (*Client, error) {
+	ep, baseURL, idURL, err := normalizeEndpoints(cfg.Endpoints)
+	if err != nil {
+		return nil, err
+	}
+
+	clk := cfg.Clock
+	if clk == nil {
+		clk = clock.SystemClock{}
+	}
+
+	scrubber := cfg.Scrubber
+	if scrubber == nil {
+		scrubber = redact.NewScrubber()
+	}
+
+	logger := cfg.Logger
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	jar, err := newTrackedJar(baseURL, idURL, cfg.InitialCookies, clk, scrubber)
+	if err != nil {
+		return nil, err
+	}
+
+	var httpClient *http.Client
+	if cfg.HTTPClient == nil {
+		httpClient = &http.Client{Timeout: defaultHTTPTimeout}
+	} else {
+		cp := *cfg.HTTPClient
+		httpClient = &cp
+	}
+
+	c := &Client{
+		endpoints:  ep,
+		baseURL:    baseURL,
+		idURL:      idURL,
+		httpClient: httpClient,
+		jar:        jar,
+		clock:      clk,
+		scrubber:   scrubber,
+		logger:     logger,
+	}
+
+	httpClient.Jar = jar
+	httpClient.CheckRedirect = c.checkRedirect
+
+	return c, nil
+}
+
+// ExportCookies returns a deterministically sorted slice of active cookies
+// currently held by the client, filtering out expired entries.
+func (c *Client) ExportCookies() []state.StoredCookie {
+	return c.jar.export()
+}
+
+func (c *Client) setCSRFToken(token string) {
+	if token == "" {
+		return
+	}
+	c.csrfMu.Lock()
+	c.csrfToken = token
+	c.csrfMu.Unlock()
+}
+
+func (c *Client) getCSRFToken() string {
+	c.csrfMu.RLock()
+	defer c.csrfMu.RUnlock()
+	return c.csrfToken
+}
+
+func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
+	if len(via) >= maxRedirects {
+		return fmt.Errorf("stopped after %d redirects", maxRedirects)
+	}
+	if inSignInFlow(req.Context()) {
+		return nil
+	}
+	if c.isSignInRedirect(req.URL) {
+		return http.ErrUseLastResponse
+	}
+	return nil
+}
+
+func (c *Client) isSignInRedirect(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	if !strings.EqualFold(c.idURL.Host, c.baseURL.Host) &&
+		strings.EqualFold(u.Host, c.idURL.Host) {
+		return true
+	}
+
+	lowerPath := strings.ToLower(u.Path)
+	signInPath := strings.ToLower(strings.TrimRight(c.endpoints.SignInPath, "/"))
+	if signInPath != "" && (lowerPath == signInPath || strings.HasPrefix(lowerPath, signInPath+"/")) {
+		return true
+	}
+	return strings.Contains(lowerPath, "/sign_in") || strings.Contains(lowerPath, "/login")
+}
+
+type httpResult struct {
+	statusCode int
+	finalURL   *url.URL
+	body       string
+}
+
+func (c *Client) doAndRead(
+	ctx context.Context,
+	method string,
+	targetURL string,
+	headers map[string]string,
+	form url.Values,
+) (httpResult, error) {
+	var bodyReader io.Reader
+	if form != nil {
+		bodyReader = strings.NewReader(form.Encode())
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, targetURL, bodyReader)
+	if err != nil {
+		return httpResult{}, c.scrubber.ScrubError(fmt.Errorf("build request: %w", err))
+	}
+	if form != nil {
+		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return httpResult{}, c.scrubber.ScrubError(fmt.Errorf("%w: %w", ErrTransportInterrupted, err))
+	}
+	defer func() {
+		_ = resp.Body.Close()
+	}()
+
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, maxResponseBodyBytes))
+	if err != nil {
+		return httpResult{}, c.scrubber.ScrubError(fmt.Errorf("%w: read response body: %w", ErrTransportInterrupted, err))
+	}
+
+	bodyStr := string(rawBody)
+	if token := extractMetaCSRFToken(bodyStr); token != "" {
+		c.setCSRFToken(token)
+	}
+
+	var finalURL *url.URL
+	if resp.Request != nil {
+		finalURL = resp.Request.URL
+	}
+
+	return httpResult{
+		statusCode: resp.StatusCode,
+		finalURL:   finalURL,
+		body:       bodyStr,
+	}, nil
+}
+
+func withSignInFlow(ctx context.Context) context.Context {
+	return context.WithValue(ctx, ctxKeyInSignIn{}, true)
+}
+
+func inSignInFlow(ctx context.Context) bool {
+	v, _ := ctx.Value(ctxKeyInSignIn{}).(bool)
+	return v
+}
+
+func normalizeEndpoints(ep Endpoints) (Endpoints, *url.URL, *url.URL, error) {
+	defaults := DefaultEndpoints()
+
+	if ep.BaseURL != "" && ep.IDBaseURL == "" {
+		ep.IDBaseURL = ep.BaseURL
+	}
+	if ep.BaseURL == "" {
+		ep.BaseURL = defaults.BaseURL
+	}
+	if ep.IDBaseURL == "" {
+		ep.IDBaseURL = defaults.IDBaseURL
+	}
+	if ep.VerifyPath == "" {
+		ep.VerifyPath = defaults.VerifyPath
+	}
+	if ep.SignInPath == "" {
+		ep.SignInPath = defaults.SignInPath
+	}
+	if ep.PasswordSubmitPath == "" {
+		ep.PasswordSubmitPath = defaults.PasswordSubmitPath
+	}
+	if ep.TOTPSubmitPath == "" {
+		ep.TOTPSubmitPath = defaults.TOTPSubmitPath
+	}
+	if ep.RefreshPath == "" {
+		ep.RefreshPath = defaults.RefreshPath
+	}
+
+	baseURL, err := parseEndpointBaseURL("BaseURL", ep.BaseURL)
+	if err != nil {
+		return Endpoints{}, nil, nil, err
+	}
+	idURL, err := parseEndpointBaseURL("IDBaseURL", ep.IDBaseURL)
+	if err != nil {
+		return Endpoints{}, nil, nil, err
+	}
+
+	ep.BaseURL = strings.TrimRight(baseURL.String(), "/")
+	ep.IDBaseURL = strings.TrimRight(idURL.String(), "/")
+	return ep, baseURL, idURL, nil
+}
+
+func parseEndpointBaseURL(name, raw string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil {
+		return nil, fmt.Errorf("invalid %s: %w", name, err)
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return nil, fmt.Errorf("invalid %s %q: must be http or https URL with host", name, raw)
+	}
+	return u, nil
+}
+
+func joinEndpointURL(base *url.URL, endpointPath string) string {
+	ref, err := url.Parse(endpointPath)
+	if err == nil && ref.IsAbs() {
+		return ref.String()
+	}
+	joined := *base
+	basePath := strings.TrimRight(base.Path, "/")
+	if ref != nil {
+		joined.Path = basePath + "/" + strings.TrimLeft(ref.Path, "/")
+		joined.RawQuery = ref.RawQuery
+		joined.Fragment = ref.Fragment
+		return joined.String()
+	}
+	joined.Path = basePath + "/" + strings.TrimLeft(endpointPath, "/")
+	return joined.String()
+}
+
+func resolveActionURL(base, fallbackBase *url.URL, action, fallbackPath string) string {
+	trimmed := strings.TrimSpace(action)
+	if trimmed == "" {
+		return joinEndpointURL(fallbackBase, fallbackPath)
+	}
+	ref, err := url.Parse(trimmed)
+	if err != nil {
+		return joinEndpointURL(fallbackBase, fallbackPath)
+	}
+	if base != nil {
+		return base.ResolveReference(ref).String()
+	}
+	return fallbackBase.ResolveReference(ref).String()
+}
+
+func isRedirectStatus(code int) bool {
+	return code >= http.StatusMultipleChoices && code < http.StatusBadRequest
+}
+
+type cookieKey struct {
+	domain string
+	path   string
+	name   string
+}
+
+type trackedJar struct {
+	mu         sync.Mutex
+	underlying *cookiejar.Jar
+	clock      clock.Clock
+	scrubber   *redact.Scrubber
+	cookies    map[cookieKey]state.StoredCookie
+}
+
+func newTrackedJar(
+	baseURL *url.URL,
+	idURL *url.URL,
+	initial []state.StoredCookie,
+	clk clock.Clock,
+	scrubber *redact.Scrubber,
+) (*trackedJar, error) {
+	jar, err := cookiejar.New(&cookiejar.Options{PublicSuffixList: publicsuffix.List})
+	if err != nil {
+		return nil, fmt.Errorf("create cookie jar: %w", err)
+	}
+
+	tj := &trackedJar{
+		underlying: jar,
+		clock:      clk,
+		scrubber:   scrubber,
+		cookies:    make(map[cookieKey]state.StoredCookie, len(initial)),
+	}
+
+	now := clk.Now()
+	for _, sc := range initial {
+		if sc.Name == "" {
+			continue
+		}
+		if sc.Value != "" {
+			scrubber.Add(sc.Value)
+		}
+		if !sc.Expires.IsZero() && sc.Expires.Before(now) {
+			continue
+		}
+
+		//nolint:gosec // G124: reconstructs persisted cookie using its stored Secure, HttpOnly, and SameSite attributes
+		hc := &http.Cookie{
+			Name:     sc.Name,
+			Value:    sc.Value,
+			Path:     sc.Path,
+			Domain:   sc.Domain,
+			Expires:  sc.Expires,
+			Secure:   sc.Secure,
+			HttpOnly: sc.HttpOnly,
+			SameSite: sc.SameSite,
+		}
+
+		if sc.Domain == "" {
+			tj.SetCookies(baseURL, []*http.Cookie{hc})
+			continue
+		}
+
+		applied := false
+		if cookieDomainMatchesURL(sc.Domain, baseURL) {
+			tj.SetCookies(baseURL, []*http.Cookie{hc})
+			applied = true
+		}
+		if !strings.EqualFold(idURL.Hostname(), baseURL.Hostname()) && cookieDomainMatchesURL(sc.Domain, idURL) {
+			tj.SetCookies(idURL, []*http.Cookie{hc})
+			applied = true
+		}
+		if !applied {
+			keyDomain := strings.ToLower(strings.TrimPrefix(sc.Domain, "."))
+			path := sc.Path
+			if path == "" {
+				path = "/"
+			}
+			stored := sc
+			stored.Path = path
+			tj.cookies[cookieKey{domain: keyDomain, path: path, name: sc.Name}] = stored
+		}
+	}
+
+	return tj, nil
+}
+
+func (j *trackedJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	j.underlying.SetCookies(u, cookies)
+	now := j.clock.Now()
+
+	for _, c := range cookies {
+		if c == nil || c.Name == "" {
+			continue
+		}
+		if c.Value != "" {
+			j.scrubber.Add(c.Value)
+		}
+
+		keyDomain := strings.ToLower(strings.TrimPrefix(c.Domain, "."))
+		if keyDomain == "" && u != nil {
+			keyDomain = strings.ToLower(u.Hostname())
+		}
+
+		path := c.Path
+		if path == "" {
+			path = "/"
+		}
+
+		key := cookieKey{
+			domain: keyDomain,
+			path:   path,
+			name:   c.Name,
+		}
+
+		expires := c.Expires
+		if expires.IsZero() && c.MaxAge > 0 {
+			expires = now.Add(time.Duration(c.MaxAge) * time.Second)
+		}
+
+		if c.MaxAge < 0 || (!expires.IsZero() && expires.Before(now)) {
+			delete(j.cookies, key)
+			continue
+		}
+
+		storedDomain := c.Domain
+		if storedDomain == "" {
+			storedDomain = keyDomain
+		}
+
+		j.cookies[key] = state.StoredCookie{
+			Name:     c.Name,
+			Value:    c.Value,
+			Path:     path,
+			Domain:   storedDomain,
+			Expires:  expires,
+			Secure:   c.Secure,
+			HttpOnly: c.HttpOnly,
+			SameSite: c.SameSite,
+		}
+	}
+}
+
+func (j *trackedJar) Cookies(u *url.URL) []*http.Cookie {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.underlying.Cookies(u)
+}
+
+func (j *trackedJar) export() []state.StoredCookie {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+
+	now := j.clock.Now()
+	out := make([]state.StoredCookie, 0, len(j.cookies))
+	for _, sc := range j.cookies {
+		if !sc.Expires.IsZero() && sc.Expires.Before(now) {
+			continue
+		}
+		out = append(out, sc)
+	}
+
+	slices.SortFunc(out, func(a, b state.StoredCookie) int {
+		if c := cmp.Compare(a.Domain, b.Domain); c != 0 {
+			return c
+		}
+		if c := cmp.Compare(a.Path, b.Path); c != 0 {
+			return c
+		}
+		return cmp.Compare(a.Name, b.Name)
+	})
+
+	return out
+}
+
+func cookieDomainMatchesURL(domain string, u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	d := strings.ToLower(strings.TrimPrefix(domain, "."))
+	h := strings.ToLower(u.Hostname())
+	if d == "" || h == "" {
+		return false
+	}
+	return h == d || strings.HasSuffix(h, "."+d)
+}
+
+var _ http.CookieJar = (*trackedJar)(nil)

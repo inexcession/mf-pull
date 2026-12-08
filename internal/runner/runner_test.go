@@ -1,0 +1,881 @@
+package runner_test
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+
+	"mf-pull/internal/alert"
+	"mf-pull/internal/clock"
+	"mf-pull/internal/mfclient"
+	"mf-pull/internal/runner"
+	"mf-pull/internal/secrets"
+	"mf-pull/internal/state"
+)
+
+type mockRefreshResult struct {
+	ack mfclient.RefreshAck
+	err error
+}
+
+type mockMFClient struct {
+	calls []string
+
+	checkSessionCalls int
+	signInCalls       int
+	refreshCalls      int
+
+	checkSessionErrs []error
+	signInErrs       []error
+	refreshResults   []mockRefreshResult
+	cookies          []state.StoredCookie
+	onRefresh        func()
+}
+
+func (m *mockMFClient) CheckSession(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	m.calls = append(m.calls, "CheckSession")
+	idx := m.checkSessionCalls
+	m.checkSessionCalls++
+	if idx < len(m.checkSessionErrs) {
+		return m.checkSessionErrs[idx]
+	}
+	return nil
+}
+
+func (m *mockMFClient) SignIn(ctx context.Context, creds secrets.Store) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if creds == nil {
+		return errors.New("nil creds store")
+	}
+	m.calls = append(m.calls, "SignIn")
+	idx := m.signInCalls
+	m.signInCalls++
+	if idx < len(m.signInErrs) {
+		return m.signInErrs[idx]
+	}
+	return nil
+}
+
+func (m *mockMFClient) RequestBulkRefresh(ctx context.Context) (mfclient.RefreshAck, error) {
+	if err := ctx.Err(); err != nil {
+		return mfclient.RefreshAck{}, err
+	}
+	m.calls = append(m.calls, "RequestBulkRefresh")
+	if m.onRefresh != nil {
+		m.onRefresh()
+	}
+	idx := m.refreshCalls
+	m.refreshCalls++
+	if idx < len(m.refreshResults) {
+		return m.refreshResults[idx].ack, m.refreshResults[idx].err
+	}
+	return mfclient.RefreshAck{Status: "ok", AccountsUpdating: true}, nil
+}
+
+func (m *mockMFClient) ExportCookies() []state.StoredCookie {
+	out := make([]state.StoredCookie, len(m.cookies))
+	copy(out, m.cookies)
+	return out
+}
+
+type mockCredsStore struct{}
+
+func (mockCredsStore) Email(context.Context) (string, error)    { return "user@example.test", nil }
+func (mockCredsStore) Password(context.Context) (string, error) { return "test-password", nil }
+func (mockCredsStore) TOTPSeed(context.Context) (string, error) { return "JBSWY3DPEHPK3PXP", nil }
+
+type spyNotifier struct {
+	alerts []alert.Alert
+	err    error
+}
+
+func (s *spyNotifier) Notify(_ context.Context, a alert.Alert) error {
+	s.alerts = append(s.alerts, a)
+	return s.err
+}
+
+func newTestRunner(
+	t *testing.T,
+	dir string,
+	client runner.MFClient,
+	clk clock.Clock,
+	notifier *alert.DedupNotifier,
+	hasSavedSession bool,
+) (*runner.Runner, *state.Store) {
+	t.Helper()
+	store := state.NewStore(dir)
+	if notifier == nil {
+		notifier = alert.NewDedupNotifier(
+			alert.NopNotifier{},
+			&runner.AlertStateAdapter{Store: store},
+			nil,
+			clk.Now,
+		)
+	}
+	r, err := runner.New(runner.Config{
+		Store:           store,
+		Client:          client,
+		Creds:           mockCredsStore{},
+		Clock:           clk,
+		Notifier:        notifier,
+		HasSavedSession: hasSavedSession,
+	})
+	if err != nil {
+		t.Fatalf("runner.New: %v", err)
+	}
+	return r, store
+}
+
+func TestNewValidationAndDefaults(t *testing.T) {
+	t.Parallel()
+
+	store := state.NewStore(t.TempDir())
+	client := &mockMFClient{}
+	creds := mockCredsStore{}
+
+	if _, err := runner.New(runner.Config{Client: client, Creds: creds}); err == nil {
+		t.Fatal("expected error when Store is nil")
+	}
+	if _, err := runner.New(runner.Config{Store: store, Creds: creds}); err == nil {
+		t.Fatal("expected error when Client is nil")
+	}
+	if _, err := runner.New(runner.Config{Store: store, Client: client}); err == nil {
+		t.Fatal("expected error when Creds is nil")
+	}
+
+	r, err := runner.New(runner.Config{
+		Store:  store,
+		Client: client,
+		Creds:  creds,
+	})
+	if err != nil {
+		t.Fatalf("runner.New with defaults failed: %v", err)
+	}
+	if r == nil {
+		t.Fatal("runner.New returned nil")
+	}
+}
+
+func TestAlertStateAdapterNilStoreAndRoundtrip(t *testing.T) {
+	t.Parallel()
+
+	var nilAdapter *runner.AlertStateAdapter
+	if _, err := nilAdapter.LoadAlertState(); err == nil {
+		t.Fatal("expected error on nil AlertStateAdapter.LoadAlertState")
+	}
+	if err := nilAdapter.SaveAlertState(alert.State{}); err == nil {
+		t.Fatal("expected error on nil AlertStateAdapter.SaveAlertState")
+	}
+
+	emptyAdapter := &runner.AlertStateAdapter{}
+	if _, err := emptyAdapter.LoadAlertState(); err == nil {
+		t.Fatal("expected error on nil Store in LoadAlertState")
+	}
+	if err := emptyAdapter.SaveAlertState(alert.State{}); err == nil {
+		t.Fatal("expected error on nil Store in SaveAlertState")
+	}
+
+	store := state.NewStore(t.TempDir())
+	adapter := &runner.AlertStateAdapter{Store: store}
+	want := alert.State{
+		Active:          true,
+		Key:             "auth_failed",
+		FirstAlertAt:    time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC),
+		LastAlertAt:     time.Date(2026, 12, 8, 13, 0, 0, 0, time.UTC),
+		SuppressedCount: 2,
+	}
+	if err := adapter.SaveAlertState(want); err != nil {
+		t.Fatalf("SaveAlertState: %v", err)
+	}
+	got, err := adapter.LoadAlertState()
+	if err != nil {
+		t.Fatalf("LoadAlertState: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("LoadAlertState = %+v, want %+v", got, want)
+	}
+}
+
+func TestRunHappyPathWithSavedSession(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	// 2026-12-08 15:30 UTC == 2026-12-09 00:30 JST (tests Tokyo date calculation).
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 15, 30, 0, 0, time.UTC))
+	store := state.NewStore(dir)
+
+	// Pre-populate an active alert state to verify recovery resets it.
+	if err := store.SaveAlertState(state.AlertState{
+		Active:          true,
+		Key:             "auth_failed",
+		FirstAlertAt:    clk.Now().Add(-time.Hour),
+		LastAlertAt:     clk.Now().Add(-time.Minute),
+		SuppressedCount: 3,
+	}); err != nil {
+		t.Fatalf("seed alert state: %v", err)
+	}
+
+	rotatedCookies := []state.StoredCookie{
+		{
+			Name:     "_mf_session",
+			Value:    "rotated-cookie-val",
+			Domain:   "moneyforward.com",
+			Path:     "/",
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		},
+	}
+
+	var seenInFlight bool
+	client := &mockMFClient{
+		cookies: rotatedCookies,
+		refreshResults: []mockRefreshResult{
+			{ack: mfclient.RefreshAck{Status: "accepted", AccountsUpdating: true}},
+		},
+	}
+	client.onRefresh = func() {
+		rec, err := store.LoadRefreshRecord()
+		if err != nil {
+			t.Errorf("LoadRefreshRecord during refresh: %v", err)
+			return
+		}
+		if rec != nil && rec.Status == state.StatusInFlight && rec.TokyoDate == "2026-12-09" {
+			seenInFlight = true
+		}
+	}
+
+	spy := &spyNotifier{}
+	notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: store}, nil, clk.Now)
+	r, _ := newTestRunner(t, dir, client, clk, notifier, true)
+
+	res, err := r.Run(t.Context())
+	if err != nil {
+		t.Fatalf("Run unexpected error: %v", err)
+	}
+	if res.TokyoDate != "2026-12-09" {
+		t.Fatalf("TokyoDate = %q, want %q", res.TokyoDate, "2026-12-09")
+	}
+	if res.Outcome != runner.OutcomeAcknowledged {
+		t.Fatalf("Outcome = %q, want %q", res.Outcome, runner.OutcomeAcknowledged)
+	}
+	if res.Reauthenticated {
+		t.Fatal("Reauthenticated = true, want false")
+	}
+	if res.AckSummary != "accepted" {
+		t.Fatalf("AckSummary = %q, want %q", res.AckSummary, "accepted")
+	}
+	if !seenInFlight {
+		t.Fatal("in_flight record was not persisted before RequestBulkRefresh")
+	}
+	if !reflect.DeepEqual(client.calls, []string{"CheckSession", "RequestBulkRefresh"}) {
+		t.Fatalf("client calls = %v, want [CheckSession RequestBulkRefresh]", client.calls)
+	}
+	if client.signInCalls != 0 {
+		t.Fatalf("SignIn called %d times, want 0", client.signInCalls)
+	}
+
+	rec, err := store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord: %v", err)
+	}
+	if rec == nil || rec.Status != state.StatusAcknowledged || rec.TokyoDate != "2026-12-09" || rec.AckSummary != "accepted" {
+		t.Fatalf("unexpected saved refresh record: %+v", rec)
+	}
+	if rec.AcknowledgedAt == nil {
+		t.Fatal("AcknowledgedAt should be populated")
+	}
+
+	savedCookies, err := store.Cookies().Load()
+	if err != nil {
+		t.Fatalf("Cookies().Load: %v", err)
+	}
+	if !reflect.DeepEqual(savedCookies, rotatedCookies) {
+		t.Fatalf("saved cookies = %+v, want %+v", savedCookies, rotatedCookies)
+	}
+
+	alertState, err := store.LoadAlertState()
+	if err != nil {
+		t.Fatalf("LoadAlertState: %v", err)
+	}
+	if alertState.Active {
+		t.Fatalf("alertState.Active = true, want false after successful refresh")
+	}
+	if len(spy.alerts) != 0 {
+		t.Fatalf("unexpected alerts sent: %+v", spy.alerts)
+	}
+}
+
+func TestRunExpiredSessionTriggersSingleSignInAndSingleRefresh(t *testing.T) {
+	t.Parallel()
+
+	t.Run("expired_on_check_session", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		cookies := []state.StoredCookie{{Name: "session", Value: "fresh"}}
+		client := &mockMFClient{
+			checkSessionErrs: []error{mfclient.ErrSessionExpired},
+			refreshResults: []mockRefreshResult{
+				{ack: mfclient.RefreshAck{Status: "ok", AccountsUpdating: true}},
+			},
+			cookies: cookies,
+		}
+
+		r, store := newTestRunner(t, dir, client, clk, nil, true)
+		res, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("Run unexpected error: %v", err)
+		}
+		if res.Outcome != runner.OutcomeAcknowledged {
+			t.Fatalf("Outcome = %q, want %q", res.Outcome, runner.OutcomeAcknowledged)
+		}
+		if !res.Reauthenticated {
+			t.Fatal("Reauthenticated = false, want true")
+		}
+		if !reflect.DeepEqual(client.calls, []string{"CheckSession", "SignIn", "RequestBulkRefresh"}) {
+			t.Fatalf("client calls = %v, want [CheckSession SignIn RequestBulkRefresh]", client.calls)
+		}
+		savedCookies, err := store.Cookies().Load()
+		if err != nil {
+			t.Fatalf("Cookies().Load: %v", err)
+		}
+		if !reflect.DeepEqual(savedCookies, cookies) {
+			t.Fatalf("saved cookies = %+v, want %+v", savedCookies, cookies)
+		}
+	})
+
+	t.Run("expired_during_refresh_retries_once", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		cookies := []state.StoredCookie{{Name: "session", Value: "reauthed"}}
+		client := &mockMFClient{
+			refreshResults: []mockRefreshResult{
+				{err: mfclient.ErrSessionExpired},
+				{ack: mfclient.RefreshAck{Status: "queued", AccountsUpdating: true}},
+			},
+			cookies: cookies,
+		}
+
+		r, store := newTestRunner(t, dir, client, clk, nil, true)
+		res, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("Run unexpected error: %v", err)
+		}
+		if res.Outcome != runner.OutcomeAcknowledged || !res.Reauthenticated || res.AckSummary != "queued" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if !reflect.DeepEqual(client.calls, []string{"CheckSession", "RequestBulkRefresh", "SignIn", "RequestBulkRefresh"}) {
+			t.Fatalf("client calls = %v", client.calls)
+		}
+		savedCookies, err := store.Cookies().Load()
+		if err != nil {
+			t.Fatalf("Cookies().Load: %v", err)
+		}
+		if !reflect.DeepEqual(savedCookies, cookies) {
+			t.Fatalf("saved cookies = %+v, want %+v", savedCookies, cookies)
+		}
+	})
+
+	t.Run("expired_during_refresh_and_signin_fails_does_not_leave_inflight", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		store := state.NewStore(dir)
+		spy := &spyNotifier{}
+		notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: store}, nil, clk.Now)
+		client := &mockMFClient{
+			refreshResults: []mockRefreshResult{{err: mfclient.ErrSessionExpired}},
+			signInErrs:     []error{mfclient.ErrInvalidCredentials},
+		}
+
+		r, _ := newTestRunner(t, dir, client, clk, notifier, true)
+		res, err := r.Run(t.Context())
+		if !errors.Is(err, mfclient.ErrInvalidCredentials) {
+			t.Fatalf("Run error = %v, want ErrInvalidCredentials", err)
+		}
+		if res.Outcome != runner.OutcomeFailed {
+			t.Fatalf("Outcome = %q, want %q", res.Outcome, runner.OutcomeFailed)
+		}
+		rec, loadErr := store.LoadRefreshRecord()
+		if loadErr != nil {
+			t.Fatalf("LoadRefreshRecord: %v", loadErr)
+		}
+		if rec != nil {
+			t.Fatalf("expected no refresh record left behind after rejected unauthenticated refresh, got %+v", rec)
+		}
+		if len(spy.alerts) != 1 || spy.alerts[0].Key != "auth_invalid_credentials" {
+			t.Fatalf("unexpected alerts: %+v", spy.alerts)
+		}
+	})
+
+	t.Run("no_saved_session_signs_in_directly", func(t *testing.T) {
+		t.Parallel()
+
+		dir := t.TempDir()
+		clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+		client := &mockMFClient{}
+
+		r, _ := newTestRunner(t, dir, client, clk, nil, false)
+		res, err := r.Run(t.Context())
+		if err != nil {
+			t.Fatalf("Run unexpected error: %v", err)
+		}
+		if res.Outcome != runner.OutcomeAcknowledged || !res.Reauthenticated {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		if !reflect.DeepEqual(client.calls, []string{"SignIn", "RequestBulkRefresh"}) {
+			t.Fatalf("client calls = %v, want [SignIn RequestBulkRefresh]", client.calls)
+		}
+	})
+}
+
+func TestRunAlreadyAcknowledgedTodaySkipsWithoutCallingClient(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	today := clock.TokyoDate(clk.Now())
+	store := state.NewStore(dir)
+	ackAt := clk.Now().Add(-10 * time.Minute)
+	if err := store.SaveRefreshRecord(state.RefreshRecord{
+		TokyoDate:      today,
+		Status:         state.StatusAcknowledged,
+		AttemptedAt:    ackAt.Add(-2 * time.Second),
+		AcknowledgedAt: &ackAt,
+		AckSummary:     "already-ok",
+	}); err != nil {
+		t.Fatalf("SaveRefreshRecord: %v", err)
+	}
+
+	client := &mockMFClient{}
+	r, _ := newTestRunner(t, dir, client, clk, nil, true)
+
+	res, err := r.Run(t.Context())
+	if err != nil {
+		t.Fatalf("Run unexpected error: %v", err)
+	}
+	if res.Outcome != runner.OutcomeSkippedAlreadyAcknowledged {
+		t.Fatalf("Outcome = %q, want %q", res.Outcome, runner.OutcomeSkippedAlreadyAcknowledged)
+	}
+	if res.AckSummary != "already-ok" {
+		t.Fatalf("AckSummary = %q, want %q", res.AckSummary, "already-ok")
+	}
+	if len(client.calls) != 0 {
+		t.Fatalf("expected zero client calls, got %v", client.calls)
+	}
+}
+
+func TestRunCrashedInFlightPromotesToOutcomeUnknownAlertsOnceAndBlocks(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	today := clock.TokyoDate(clk.Now())
+	store := state.NewStore(dir)
+	if err := store.SaveRefreshRecord(state.RefreshRecord{
+		TokyoDate:   today,
+		Status:      state.StatusInFlight,
+		AttemptedAt: clk.Now().Add(-5 * time.Minute),
+	}); err != nil {
+		t.Fatalf("SaveRefreshRecord: %v", err)
+	}
+
+	spy := &spyNotifier{}
+	notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: store}, nil, clk.Now)
+	client := &mockMFClient{}
+	r, _ := newTestRunner(t, dir, client, clk, notifier, true)
+
+	// First run promotes in_flight -> outcome_unknown and sends alert.
+	res1, err1 := r.Run(t.Context())
+	if !errors.Is(err1, runner.ErrOutcomeUnknown) {
+		t.Fatalf("first Run error = %v, want ErrOutcomeUnknown", err1)
+	}
+	if res1.Outcome != runner.OutcomeBlockedUnknown {
+		t.Fatalf("first Outcome = %q, want %q", res1.Outcome, runner.OutcomeBlockedUnknown)
+	}
+	if len(client.calls) != 0 {
+		t.Fatalf("expected zero client calls, got %v", client.calls)
+	}
+
+	rec, err := store.LoadRefreshRecord()
+	if err != nil {
+		t.Fatalf("LoadRefreshRecord: %v", err)
+	}
+	if rec == nil || rec.Status != state.StatusOutcomeUnknown || rec.LastErrorCategory != "process_interrupted" {
+		t.Fatalf("unexpected record after promotion: %+v", rec)
+	}
+	if len(spy.alerts) != 1 {
+		t.Fatalf("alert count = %d, want 1", len(spy.alerts))
+	}
+	wantKey := "outcome_unknown:" + today
+	if spy.alerts[0].Key != wantKey || spy.alerts[0].Severity != "error" {
+		t.Fatalf("unexpected alert: %+v", spy.alerts[0])
+	}
+	if !strings.Contains(strings.ToLower(spy.alerts[0].Action), "money forward") {
+		t.Fatalf("alert action should mention checking Money Forward manually: %q", spy.alerts[0].Action)
+	}
+
+	// Second run on the same Tokyo date remains blocked and deduplicates the alert.
+	clk.Advance(10 * time.Minute)
+	res2, err2 := r.Run(t.Context())
+	if !errors.Is(err2, runner.ErrOutcomeUnknown) {
+		t.Fatalf("second Run error = %v, want ErrOutcomeUnknown", err2)
+	}
+	if res2.Outcome != runner.OutcomeBlockedUnknown {
+		t.Fatalf("second Outcome = %q, want %q", res2.Outcome, runner.OutcomeBlockedUnknown)
+	}
+	if len(spy.alerts) != 1 {
+		t.Fatalf("expected duplicate alert to be suppressed, got %d alerts", len(spy.alerts))
+	}
+	if len(client.calls) != 0 {
+		t.Fatalf("expected zero client calls on second run, got %v", client.calls)
+	}
+
+	// Advancing to the next Tokyo date allows a new run to proceed.
+	clk.Advance(24 * time.Hour)
+	res3, err3 := r.Run(t.Context())
+	if err3 != nil {
+		t.Fatalf("next-day Run unexpected error: %v", err3)
+	}
+	if res3.Outcome != runner.OutcomeAcknowledged {
+		t.Fatalf("next-day Outcome = %q, want %q", res3.Outcome, runner.OutcomeAcknowledged)
+	}
+}
+
+func TestRunTransportAndUnacknowledgedErrorsMarkOutcomeUnknown(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name         string
+		refreshErr   error
+		wantCategory string
+	}{
+		{
+			name:         "transport_interrupted",
+			refreshErr:   mfclient.ErrTransportInterrupted,
+			wantCategory: "transport_interrupted",
+		},
+		{
+			name:         "unacknowledged_refresh",
+			refreshErr:   mfclient.ErrUnacknowledgedRefresh,
+			wantCategory: "unacknowledged_refresh",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+			today := clock.TokyoDate(clk.Now())
+			store := state.NewStore(dir)
+			spy := &spyNotifier{}
+			notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: store}, nil, clk.Now)
+			client := &mockMFClient{
+				refreshResults: []mockRefreshResult{{err: tc.refreshErr}},
+			}
+
+			r, _ := newTestRunner(t, dir, client, clk, notifier, true)
+			res, err := r.Run(t.Context())
+			if !errors.Is(err, runner.ErrOutcomeUnknown) || !errors.Is(err, tc.refreshErr) {
+				t.Fatalf("Run error = %v, want ErrOutcomeUnknown and %v", err, tc.refreshErr)
+			}
+			if res.Outcome != runner.OutcomeBlockedUnknown {
+				t.Fatalf("Outcome = %q, want %q", res.Outcome, runner.OutcomeBlockedUnknown)
+			}
+			rec, loadErr := store.LoadRefreshRecord()
+			if loadErr != nil {
+				t.Fatalf("LoadRefreshRecord: %v", loadErr)
+			}
+			if rec == nil || rec.Status != state.StatusOutcomeUnknown || rec.LastErrorCategory != tc.wantCategory {
+				t.Fatalf("unexpected record: %+v", rec)
+			}
+			if len(spy.alerts) != 1 || spy.alerts[0].Key != "outcome_unknown:"+today {
+				t.Fatalf("unexpected alerts: %+v", spy.alerts)
+			}
+		})
+	}
+}
+
+func TestRunLockHeldSkipsCleanly(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	lock, err := state.TryAcquireLock(dir)
+	if err != nil {
+		t.Fatalf("TryAcquireLock: %v", err)
+	}
+	defer func() {
+		_ = lock.Release()
+	}()
+
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	client := &mockMFClient{}
+	r, _ := newTestRunner(t, dir, client, clk, nil, true)
+
+	res, runErr := r.Run(t.Context())
+	if runErr != nil {
+		t.Fatalf("Run unexpected error when locked: %v", runErr)
+	}
+	if res.Outcome != runner.OutcomeSkippedLocked {
+		t.Fatalf("Outcome = %q, want %q", res.Outcome, runner.OutcomeSkippedLocked)
+	}
+	if res.TokyoDate != "2026-12-08" {
+		t.Fatalf("TokyoDate = %q, want %q", res.TokyoDate, "2026-12-08")
+	}
+	if len(client.calls) != 0 {
+		t.Fatalf("expected zero client calls when locked, got %v", client.calls)
+	}
+}
+
+func TestRunAuthFailuresDeduplicateAlertAndResetAfterRecovery(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	store := state.NewStore(dir)
+	spy := &spyNotifier{}
+	notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: store}, nil, clk.Now)
+
+	client := &mockMFClient{
+		checkSessionErrs: []error{
+			mfclient.ErrSessionExpired,
+			mfclient.ErrSessionExpired,
+			mfclient.ErrSessionExpired,
+			mfclient.ErrSessionExpired,
+		},
+		signInErrs: []error{
+			mfclient.ErrInvalidCredentials,
+			mfclient.ErrInvalidCredentials,
+			nil,
+			mfclient.ErrInvalidCredentials,
+		},
+	}
+
+	r, _ := newTestRunner(t, dir, client, clk, notifier, true)
+
+	// 1st failure sends alert.
+	res1, err1 := r.Run(t.Context())
+	if !errors.Is(err1, mfclient.ErrInvalidCredentials) {
+		t.Fatalf("1st Run error = %v, want ErrInvalidCredentials", err1)
+	}
+	if res1.Outcome != runner.OutcomeFailed {
+		t.Fatalf("1st Outcome = %q, want %q", res1.Outcome, runner.OutcomeFailed)
+	}
+	if client.refreshCalls != 0 {
+		t.Fatalf("RequestBulkRefresh called %d times on auth failure, want 0", client.refreshCalls)
+	}
+	if len(spy.alerts) != 1 || spy.alerts[0].Key != "auth_invalid_credentials" {
+		t.Fatalf("unexpected alerts after 1st failure: %+v", spy.alerts)
+	}
+
+	// 2nd identical failure is suppressed.
+	clk.Advance(5 * time.Minute)
+	res2, err2 := r.Run(t.Context())
+	if !errors.Is(err2, mfclient.ErrInvalidCredentials) {
+		t.Fatalf("2nd Run error = %v, want ErrInvalidCredentials", err2)
+	}
+	if res2.Outcome != runner.OutcomeFailed {
+		t.Fatalf("2nd Outcome = %q, want %q", res2.Outcome, runner.OutcomeFailed)
+	}
+	if client.refreshCalls != 0 {
+		t.Fatalf("RequestBulkRefresh called %d times on auth failure, want 0", client.refreshCalls)
+	}
+	if len(spy.alerts) != 1 {
+		t.Fatalf("expected repeat alert suppression, got %d alerts", len(spy.alerts))
+	}
+
+	alertSt, err := store.LoadAlertState()
+	if err != nil {
+		t.Fatalf("LoadAlertState: %v", err)
+	}
+	if !alertSt.Active || alertSt.SuppressedCount != 1 {
+		t.Fatalf("unexpected alert state: %+v", alertSt)
+	}
+
+	// 3rd run recovers -> refreshes and resets alert dedup state.
+	clk.Advance(5 * time.Minute)
+	res3, err3 := r.Run(t.Context())
+	if err3 != nil {
+		t.Fatalf("3rd Run unexpected error: %v", err3)
+	}
+	if res3.Outcome != runner.OutcomeAcknowledged {
+		t.Fatalf("3rd Outcome = %q, want %q", res3.Outcome, runner.OutcomeAcknowledged)
+	}
+	if client.refreshCalls != 1 {
+		t.Fatalf("RequestBulkRefresh calls = %d, want 1", client.refreshCalls)
+	}
+
+	alertSt, err = store.LoadAlertState()
+	if err != nil {
+		t.Fatalf("LoadAlertState after recovery: %v", err)
+	}
+	if alertSt.Active {
+		t.Fatalf("expected alert state reset after recovery, got %+v", alertSt)
+	}
+
+	// Next day, the same auth failure alerts again because recovery reset dedup state.
+	clk.Advance(24 * time.Hour)
+	res4, err4 := r.Run(t.Context())
+	if !errors.Is(err4, mfclient.ErrInvalidCredentials) {
+		t.Fatalf("4th Run error = %v, want ErrInvalidCredentials", err4)
+	}
+	if res4.Outcome != runner.OutcomeFailed {
+		t.Fatalf("4th Outcome = %q, want %q", res4.Outcome, runner.OutcomeFailed)
+	}
+	if len(spy.alerts) != 2 || spy.alerts[1].Key != "auth_invalid_credentials" {
+		t.Fatalf("unexpected alerts after recovery + new failure: %+v", spy.alerts)
+	}
+}
+
+func TestRunAuthErrorClassifications(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		signErr error
+		wantKey string
+	}{
+		{
+			name:    "invalid_credentials",
+			signErr: mfclient.ErrInvalidCredentials,
+			wantKey: "auth_invalid_credentials",
+		},
+		{
+			name:    "invalid_totp",
+			signErr: mfclient.ErrInvalidTOTP,
+			wantKey: "auth_invalid_totp",
+		},
+		{
+			name:    "interactive_challenge",
+			signErr: mfclient.ErrInteractiveChallenge,
+			wantKey: "auth_interactive_challenge",
+		},
+		{
+			name:    "generic_auth_failure",
+			signErr: errors.New("unexpected upstream 500"),
+			wantKey: "auth_failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			dir := t.TempDir()
+			clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+			store := state.NewStore(dir)
+			spy := &spyNotifier{}
+			notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: store}, nil, clk.Now)
+			client := &mockMFClient{signInErrs: []error{tc.signErr}}
+
+			r, _ := newTestRunner(t, dir, client, clk, notifier, false)
+			res, err := r.Run(t.Context())
+			if !errors.Is(err, tc.signErr) {
+				t.Fatalf("Run error = %v, want %v", err, tc.signErr)
+			}
+			if res.Outcome != runner.OutcomeFailed {
+				t.Fatalf("Outcome = %q, want %q", res.Outcome, runner.OutcomeFailed)
+			}
+			if client.refreshCalls != 0 {
+				t.Fatalf("RequestBulkRefresh called %d times, want 0", client.refreshCalls)
+			}
+			if len(spy.alerts) != 1 || spy.alerts[0].Key != tc.wantKey {
+				t.Fatalf("alerts = %+v, want single alert with key %q", spy.alerts, tc.wantKey)
+			}
+		})
+	}
+}
+
+func TestCheckLoginSignsInSavesCookiesNeverRefreshesAndHandlesLockAndAlerts(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	clk := clock.NewFixed(time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC))
+	store := state.NewStore(dir)
+	spy := &spyNotifier{}
+	notifier := alert.NewDedupNotifier(spy, &runner.AlertStateAdapter{Store: store}, nil, clk.Now)
+
+	cookies := []state.StoredCookie{
+		{Name: "_mf_session", Value: "checked-login-cookie", Domain: "moneyforward.com", Path: "/"},
+	}
+	client := &mockMFClient{
+		signInErrs: []error{mfclient.ErrInteractiveChallenge, nil},
+		cookies:    cookies,
+	}
+
+	r, _ := newTestRunner(t, dir, client, clk, notifier, false)
+
+	// Failure sends deduplicated alert and never refreshes.
+	err := r.CheckLogin(t.Context())
+	if !errors.Is(err, mfclient.ErrInteractiveChallenge) {
+		t.Fatalf("CheckLogin error = %v, want ErrInteractiveChallenge", err)
+	}
+	if client.refreshCalls != 0 {
+		t.Fatalf("RequestBulkRefresh called %d times, want 0", client.refreshCalls)
+	}
+	if len(spy.alerts) != 1 || spy.alerts[0].Key != "auth_interactive_challenge" {
+		t.Fatalf("unexpected alerts: %+v", spy.alerts)
+	}
+
+	// Success signs in, saves cookies, resets alert state, and never touches refresh-state.json.
+	if err = r.CheckLogin(t.Context()); err != nil {
+		t.Fatalf("CheckLogin recovery error: %v", err)
+	}
+	if client.refreshCalls != 0 {
+		t.Fatalf("RequestBulkRefresh called %d times, want 0", client.refreshCalls)
+	}
+	if !reflect.DeepEqual(client.calls, []string{"SignIn", "SignIn"}) {
+		t.Fatalf("client calls = %v, want [SignIn SignIn]", client.calls)
+	}
+	savedCookies, err := store.Cookies().Load()
+	if err != nil {
+		t.Fatalf("Cookies().Load: %v", err)
+	}
+	if !reflect.DeepEqual(savedCookies, cookies) {
+		t.Fatalf("saved cookies = %+v, want %+v", savedCookies, cookies)
+	}
+	alertSt, err := store.LoadAlertState()
+	if err != nil {
+		t.Fatalf("LoadAlertState: %v", err)
+	}
+	if alertSt.Active {
+		t.Fatalf("expected alert state reset after CheckLogin success, got %+v", alertSt)
+	}
+	if rec, loadErr := store.LoadRefreshRecord(); loadErr != nil || rec != nil {
+		t.Fatalf("CheckLogin must not create refresh-state.json, got rec=%+v err=%v", rec, loadErr)
+	}
+
+	// Locked state directory returns state.ErrLocked without calling SignIn.
+	lock, err := state.TryAcquireLock(filepath.Clean(dir))
+	if err != nil {
+		t.Fatalf("TryAcquireLock: %v", err)
+	}
+	defer func() {
+		_ = lock.Release()
+	}()
+
+	err = r.CheckLogin(t.Context())
+	if !errors.Is(err, state.ErrLocked) {
+		t.Fatalf("CheckLogin when locked error = %v, want state.ErrLocked", err)
+	}
+	if client.signInCalls != 2 {
+		t.Fatalf("SignIn calls = %d, want 2 (no call when locked)", client.signInCalls)
+	}
+}

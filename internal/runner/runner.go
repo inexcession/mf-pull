@@ -1,0 +1,483 @@
+// Package runner orchestrates the Money Forward refresh and login-check workflows.
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+
+	"mf-pull/internal/alert"
+	"mf-pull/internal/clock"
+	"mf-pull/internal/mfclient"
+	"mf-pull/internal/secrets"
+	"mf-pull/internal/state"
+)
+
+// ErrOutcomeUnknown indicates that a refresh attempt for the current Tokyo date
+// could not be confirmed as either unsubmitted or acknowledged, so automated
+// retries are blocked until an operator verifies the state.
+var ErrOutcomeUnknown = errors.New("refresh outcome unknown for current Tokyo date")
+
+// MFClient defines the Money Forward client operations required by Runner.
+type MFClient interface {
+	CheckSession(ctx context.Context) error
+	SignIn(ctx context.Context, creds secrets.Store) error
+	RequestBulkRefresh(ctx context.Context) (mfclient.RefreshAck, error)
+	ExportCookies() []state.StoredCookie
+}
+
+// Outcome describes the high-level result of a Runner.Run execution.
+type Outcome string
+
+const (
+	// OutcomeAcknowledged indicates the bulk refresh succeeded and was acknowledged.
+	OutcomeAcknowledged Outcome = "acknowledged"
+	// OutcomeSkippedAlreadyAcknowledged indicates a refresh was already acknowledged for the current Tokyo date.
+	OutcomeSkippedAlreadyAcknowledged Outcome = "skipped_already_acknowledged"
+	// OutcomeSkippedLocked indicates another process currently holds the state directory lock.
+	OutcomeSkippedLocked Outcome = "skipped_locked"
+	// OutcomeBlockedUnknown indicates the run was blocked because the current Tokyo date has an unknown refresh outcome.
+	OutcomeBlockedUnknown Outcome = "blocked_unknown"
+	// OutcomeFailed indicates the run failed before a refresh was acknowledged.
+	OutcomeFailed Outcome = "failed"
+)
+
+// Result summarizes the outcome of a single Runner.Run invocation.
+type Result struct {
+	TokyoDate       string
+	Outcome         Outcome
+	Reauthenticated bool
+	AckSummary      string
+}
+
+// AlertStateAdapter adapts *state.Store to the alert.StateStore interface.
+type AlertStateAdapter struct {
+	Store *state.Store
+}
+
+var _ alert.StateStore = (*AlertStateAdapter)(nil)
+
+// LoadAlertState loads alert deduplication state from the underlying store.
+func (a *AlertStateAdapter) LoadAlertState() (alert.State, error) {
+	if a == nil || a.Store == nil {
+		return alert.State{}, errors.New("alert state adapter: store is nil")
+	}
+	st, err := a.Store.LoadAlertState()
+	if err != nil {
+		return alert.State{}, fmt.Errorf("load alert state: %w", err)
+	}
+	return alert.State{
+		Active:          st.Active,
+		Key:             st.Key,
+		FirstAlertAt:    st.FirstAlertAt,
+		LastAlertAt:     st.LastAlertAt,
+		SuppressedCount: st.SuppressedCount,
+	}, nil
+}
+
+// SaveAlertState persists alert deduplication state to the underlying store.
+func (a *AlertStateAdapter) SaveAlertState(st alert.State) error {
+	if a == nil || a.Store == nil {
+		return errors.New("alert state adapter: store is nil")
+	}
+	if err := a.Store.SaveAlertState(state.AlertState{
+		Active:          st.Active,
+		Key:             st.Key,
+		FirstAlertAt:    st.FirstAlertAt,
+		LastAlertAt:     st.LastAlertAt,
+		SuppressedCount: st.SuppressedCount,
+	}); err != nil {
+		return fmt.Errorf("save alert state: %w", err)
+	}
+	return nil
+}
+
+// Config configures a Runner instance.
+type Config struct {
+	Store           *state.Store
+	Client          MFClient
+	Creds           secrets.Store
+	Clock           clock.Clock
+	Notifier        *alert.DedupNotifier
+	Logger          *slog.Logger
+	HasSavedSession bool
+}
+
+// Runner coordinates locking, idempotent daily state transitions, session
+// authentication, refresh submission, cookie persistence, and alerting.
+type Runner struct {
+	store           *state.Store
+	client          MFClient
+	creds           secrets.Store
+	clock           clock.Clock
+	notifier        *alert.DedupNotifier
+	logger          *slog.Logger
+	hasSavedSession bool
+}
+
+// New validates cfg, applies defaults for optional fields, and constructs a Runner.
+func New(cfg Config) (*Runner, error) {
+	if cfg.Store == nil {
+		return nil, errors.New("runner config: store is required")
+	}
+	if cfg.Client == nil {
+		return nil, errors.New("runner config: client is required")
+	}
+	if cfg.Creds == nil {
+		return nil, errors.New("runner config: creds store is required")
+	}
+	if cfg.Clock == nil {
+		cfg.Clock = clock.SystemClock{}
+	}
+	if cfg.Notifier == nil {
+		cfg.Notifier = alert.NewDedupNotifier(
+			alert.NopNotifier{},
+			&AlertStateAdapter{Store: cfg.Store},
+			nil,
+			cfg.Clock.Now,
+		)
+	}
+	if cfg.Logger == nil {
+		cfg.Logger = slog.New(slog.DiscardHandler)
+	}
+
+	return &Runner{
+		store:           cfg.Store,
+		client:          cfg.Client,
+		creds:           cfg.Creds,
+		clock:           cfg.Clock,
+		notifier:        cfg.Notifier,
+		logger:          cfg.Logger,
+		hasSavedSession: cfg.HasSavedSession,
+	}, nil
+}
+
+// Run executes one idempotent refresh attempt for the current Tokyo calendar date.
+func (r *Runner) Run(ctx context.Context) (Result, error) {
+	today := clock.TokyoDate(r.clock.Now())
+
+	lock, err := state.TryAcquireLock(r.store.Dir())
+	if err != nil {
+		if errors.Is(err, state.ErrLocked) {
+			r.logger.InfoContext(ctx, "refresh skipped because state directory is locked", slog.String("tokyo_date", today))
+			return Result{TokyoDate: today, Outcome: OutcomeSkippedLocked}, nil
+		}
+		return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("acquire lock: %w", err)
+	}
+	defer func() {
+		if relErr := lock.Release(); relErr != nil {
+			r.logger.WarnContext(ctx, "release lock failed", slog.Any("error", relErr))
+		}
+	}()
+
+	prevRec, err := r.store.LoadRefreshRecord()
+	if err != nil {
+		return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("load refresh record: %w", err)
+	}
+
+	if prevRec != nil && prevRec.TokyoDate == today {
+		switch prevRec.Status {
+		case state.StatusAcknowledged:
+			r.logger.InfoContext(
+				ctx,
+				"refresh already acknowledged for current Tokyo date",
+				slog.String("tokyo_date", today),
+				slog.String("ack_summary", prevRec.AckSummary),
+			)
+			return Result{
+				TokyoDate:  today,
+				Outcome:    OutcomeSkippedAlreadyAcknowledged,
+				AckSummary: prevRec.AckSummary,
+			}, nil
+		case state.StatusInFlight:
+			updated := *prevRec
+			updated.Status = state.StatusOutcomeUnknown
+			updated.LastErrorCategory = "process_interrupted"
+			if saveErr := r.store.SaveRefreshRecord(updated); saveErr != nil {
+				return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("promote in-flight record to outcome_unknown: %w", saveErr)
+			}
+			r.sendAlert(ctx, outcomeUnknownAlert(
+				today,
+				fmt.Sprintf("A previous refresh attempt started for %s but was interrupted before Money Forward acknowledged it.", today),
+			))
+			return Result{TokyoDate: today, Outcome: OutcomeBlockedUnknown}, ErrOutcomeUnknown
+		case state.StatusOutcomeUnknown:
+			r.sendAlert(ctx, outcomeUnknownAlert(
+				today,
+				fmt.Sprintf("A previous refresh attempt for %s ended with an unknown outcome and remains blocked.", today),
+			))
+			return Result{TokyoDate: today, Outcome: OutcomeBlockedUnknown}, ErrOutcomeUnknown
+		default:
+			return Result{TokyoDate: today, Outcome: OutcomeFailed}, fmt.Errorf("unexpected refresh status %q for %s", prevRec.Status, today)
+		}
+	}
+
+	reauthed, err := r.ensureAuthenticated(ctx)
+	if err != nil {
+		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, err
+	}
+
+	attemptedAt := r.clock.Now()
+	if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
+		TokyoDate:   today,
+		Status:      state.StatusInFlight,
+		AttemptedAt: attemptedAt,
+	}); saveErr != nil {
+		r.sendAlert(ctx, stateSaveAlert("Could not persist in-flight refresh state before submitting refresh."))
+		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("save in-flight refresh record: %w", saveErr)
+	}
+
+	ack, err := r.client.RequestBulkRefresh(ctx)
+	if errors.Is(err, mfclient.ErrSessionExpired) && !reauthed {
+		if signInErr := r.signInAndSaveCookies(ctx); signInErr != nil {
+			r.restoreRefreshRecord(ctx, prevRec)
+			return Result{TokyoDate: today, Outcome: OutcomeFailed}, signInErr
+		}
+		reauthed = true
+		attemptedAt = r.clock.Now()
+		if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
+			TokyoDate:   today,
+			Status:      state.StatusInFlight,
+			AttemptedAt: attemptedAt,
+		}); saveErr != nil {
+			r.sendAlert(ctx, stateSaveAlert("Could not persist in-flight refresh state before retrying refresh."))
+			return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("save in-flight refresh record for retry: %w", saveErr)
+		}
+		ack, err = r.client.RequestBulkRefresh(ctx)
+	}
+
+	if err == nil {
+		ackAt := r.clock.Now()
+		if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
+			TokyoDate:      today,
+			Status:         state.StatusAcknowledged,
+			AttemptedAt:    attemptedAt,
+			AcknowledgedAt: &ackAt,
+			AckSummary:     ack.Status,
+		}); saveErr != nil {
+			r.sendAlert(ctx, stateSaveAlert("Refresh was acknowledged by Money Forward, but persisting the acknowledged record failed."))
+			return Result{
+				TokyoDate:       today,
+				Outcome:         OutcomeFailed,
+				Reauthenticated: reauthed,
+				AckSummary:      ack.Status,
+			}, fmt.Errorf("save acknowledged refresh record: %w", saveErr)
+		}
+
+		if cookieErr := r.saveCookies(ctx); cookieErr != nil {
+			return Result{
+				TokyoDate:       today,
+				Outcome:         OutcomeFailed,
+				Reauthenticated: reauthed,
+				AckSummary:      ack.Status,
+			}, cookieErr
+		}
+
+		if resetErr := r.notifier.Reset(ctx); resetErr != nil {
+			r.logger.WarnContext(ctx, "reset alert state failed", slog.Any("error", resetErr))
+		}
+
+		return Result{
+			TokyoDate:       today,
+			Outcome:         OutcomeAcknowledged,
+			Reauthenticated: reauthed,
+			AckSummary:      ack.Status,
+		}, nil
+	}
+
+	if errors.Is(err, mfclient.ErrSessionExpired) {
+		r.restoreRefreshRecord(ctx, prevRec)
+		r.sendAlert(ctx, classifyAuthAlert(err))
+		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("request bulk refresh: %w", err)
+	}
+
+	if errors.Is(err, mfclient.ErrInteractiveChallenge) {
+		r.restoreRefreshRecord(ctx, prevRec)
+		r.sendAlert(ctx, classifyAuthAlert(err))
+		return Result{TokyoDate: today, Outcome: OutcomeFailed, Reauthenticated: reauthed}, fmt.Errorf("request bulk refresh: %w", err)
+	}
+
+	category, detail := classifyRefreshUnknownError(today, err)
+	if saveErr := r.store.SaveRefreshRecord(state.RefreshRecord{
+		TokyoDate:         today,
+		Status:            state.StatusOutcomeUnknown,
+		AttemptedAt:       attemptedAt,
+		LastErrorCategory: category,
+	}); saveErr != nil {
+		r.logger.WarnContext(ctx, "save outcome_unknown refresh record failed", slog.Any("error", saveErr))
+	}
+	r.sendAlert(ctx, outcomeUnknownAlert(today, detail))
+	return Result{
+		TokyoDate:       today,
+		Outcome:         OutcomeBlockedUnknown,
+		Reauthenticated: reauthed,
+	}, fmt.Errorf("%w: %w", ErrOutcomeUnknown, err)
+}
+
+// CheckLogin verifies credentials by performing a full sign-in without
+// submitting a bulk refresh, persisting rotated cookies and resetting alert
+// deduplication state on success.
+func (r *Runner) CheckLogin(ctx context.Context) error {
+	lock, err := state.TryAcquireLock(r.store.Dir())
+	if err != nil {
+		if errors.Is(err, state.ErrLocked) {
+			return state.ErrLocked
+		}
+		return fmt.Errorf("acquire lock: %w", err)
+	}
+	defer func() {
+		if relErr := lock.Release(); relErr != nil {
+			r.logger.WarnContext(ctx, "release lock failed", slog.Any("error", relErr))
+		}
+	}()
+
+	if signInErr := r.signInAndSaveCookies(ctx); signInErr != nil {
+		return signInErr
+	}
+
+	if resetErr := r.notifier.Reset(ctx); resetErr != nil {
+		r.logger.WarnContext(ctx, "reset alert state failed", slog.Any("error", resetErr))
+	}
+	return nil
+}
+
+func (r *Runner) ensureAuthenticated(ctx context.Context) (bool, error) {
+	if !r.hasSavedSession {
+		if err := r.signInAndSaveCookies(ctx); err != nil {
+			return false, err
+		}
+		return true, nil
+	}
+
+	err := r.client.CheckSession(ctx)
+	if err == nil {
+		return false, nil
+	}
+	if errors.Is(err, mfclient.ErrSessionExpired) {
+		if signInErr := r.signInAndSaveCookies(ctx); signInErr != nil {
+			return false, signInErr
+		}
+		return true, nil
+	}
+
+	r.sendAlert(ctx, classifyAuthAlert(err))
+	return false, fmt.Errorf("check session: %w", err)
+}
+
+func (r *Runner) signInAndSaveCookies(ctx context.Context) error {
+	if err := r.client.SignIn(ctx, r.creds); err != nil {
+		r.sendAlert(ctx, classifyAuthAlert(err))
+		return fmt.Errorf("sign in: %w", err)
+	}
+	return r.saveCookies(ctx)
+}
+
+func (r *Runner) saveCookies(ctx context.Context) error {
+	if err := r.store.Cookies().Save(r.client.ExportCookies()); err != nil {
+		r.sendAlert(ctx, stateSaveAlert("Authentication succeeded, but persisting session cookies failed."))
+		return fmt.Errorf("save cookies: %w", err)
+	}
+	return nil
+}
+
+func (r *Runner) restoreRefreshRecord(ctx context.Context, prevRec *state.RefreshRecord) {
+	if prevRec != nil {
+		if err := r.store.SaveRefreshRecord(*prevRec); err != nil {
+			r.logger.WarnContext(ctx, "restore prior refresh record failed", slog.Any("error", err))
+		}
+		return
+	}
+	recordPath := filepath.Join(r.store.Dir(), "refresh-state.json")
+	if err := os.Remove(recordPath); err != nil && !errors.Is(err, os.ErrNotExist) {
+		r.logger.WarnContext(ctx, "remove uncommitted in-flight refresh record failed", slog.Any("error", err))
+	}
+}
+
+func (r *Runner) sendAlert(ctx context.Context, a alert.Alert) {
+	if a.OccurredAt.IsZero() {
+		a.OccurredAt = r.clock.Now()
+	}
+	if _, err := r.notifier.Send(ctx, a); err != nil {
+		r.logger.WarnContext(ctx, "send alert failed", slog.String("key", a.Key), slog.Any("error", err))
+	}
+}
+
+func classifyAuthAlert(err error) alert.Alert {
+	switch {
+	case errors.Is(err, mfclient.ErrInvalidCredentials):
+		return alert.Alert{
+			Key:      "auth_invalid_credentials",
+			Severity: "error",
+			Title:    "Money Forward credentials rejected",
+			Message:  "Money Forward rejected the configured email or password.",
+			Action:   "Verify the stored email and password secrets, then run check-login to confirm authentication.",
+		}
+	case errors.Is(err, mfclient.ErrInvalidTOTP):
+		return alert.Alert{
+			Key:      "auth_invalid_totp",
+			Severity: "error",
+			Title:    "Money Forward TOTP code rejected",
+			Message:  "Money Forward rejected the generated two-factor authentication code.",
+			Action:   "Verify system clock synchronization and the stored TOTP seed, then run check-login.",
+		}
+	case errors.Is(err, mfclient.ErrInteractiveChallenge):
+		return alert.Alert{
+			Key:      "auth_interactive_challenge",
+			Severity: "error",
+			Title:    "Money Forward interactive challenge required",
+			Message:  "Money Forward requested an interactive verification challenge that cannot be automated.",
+			Action:   "Sign in manually to Money Forward in a browser to clear the challenge, then retry.",
+		}
+	default:
+		return alert.Alert{
+			Key:      "auth_failed",
+			Severity: "error",
+			Title:    "Money Forward authentication failed",
+			Message:  "Authentication with Money Forward failed before submitting a refresh.",
+			Action:   "Check network connectivity, credentials, and logs, then run check-login.",
+		}
+	}
+}
+
+func classifyRefreshUnknownError(today string, err error) (category, detail string) {
+	switch {
+	case errors.Is(err, mfclient.ErrTransportInterrupted):
+		return "transport_interrupted", fmt.Sprintf(
+			"The bulk refresh request for %s was interrupted before Money Forward returned a response.",
+			today,
+		)
+	case errors.Is(err, mfclient.ErrUnacknowledgedRefresh):
+		return "unacknowledged_refresh", fmt.Sprintf(
+			"Money Forward responded to the bulk refresh request for %s without an explicit acknowledgement.",
+			today,
+		)
+	default:
+		return "unexpected_refresh_error", fmt.Sprintf(
+			"The bulk refresh request for %s failed with an ambiguous error after submission.",
+			today,
+		)
+	}
+}
+
+func outcomeUnknownAlert(today, detail string) alert.Alert {
+	return alert.Alert{
+		Key:      "outcome_unknown:" + today,
+		Severity: "error",
+		Title:    "Evening refresh outcome unknown",
+		Message:  detail,
+		Action:   fmt.Sprintf("Check Money Forward manually to verify whether accounts refreshed for %s before clearing state or retrying.", today),
+	}
+}
+
+func stateSaveAlert(detail string) alert.Alert {
+	return alert.Alert{
+		Key:      "state_save_failed",
+		Severity: "error",
+		Title:    "Failed to persist Money Forward state",
+		Message:  detail,
+		Action:   "Check state directory permissions and available disk space before retrying.",
+	}
+}
