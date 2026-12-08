@@ -5,6 +5,7 @@ package mfclient
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -30,6 +31,8 @@ const (
 )
 
 type ctxKeyInSignIn struct{}
+
+var errDisallowedOrigin = errors.New("destination outside configured origins")
 
 // Endpoints configures the URLs and paths used by Client.
 type Endpoints struct {
@@ -159,6 +162,13 @@ func (c *Client) checkRedirect(req *http.Request, via []*http.Request) error {
 		return fmt.Errorf("stopped after %d redirects", maxRedirects)
 	}
 	if inSignInFlow(req.Context()) {
+		if !c.isAllowedOrigin(req.URL) {
+			target := ""
+			if req.URL != nil {
+				target = req.URL.Redacted()
+			}
+			return c.scrubber.ScrubError(fmt.Errorf("%w: sign-in redirect target %q", errDisallowedOrigin, target))
+		}
 		return nil
 	}
 	if c.isSignInRedirect(req.URL) {
@@ -215,6 +225,9 @@ func (c *Client) doAndRead(
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
+		if errors.Is(err, errDisallowedOrigin) {
+			return httpResult{}, c.scrubber.ScrubError(err)
+		}
 		return httpResult{}, c.scrubber.ScrubError(fmt.Errorf("%w: %w", ErrTransportInterrupted, err))
 	}
 	defer func() {
@@ -322,19 +335,69 @@ func joinEndpointURL(base *url.URL, endpointPath string) string {
 	return joined.String()
 }
 
-func resolveActionURL(base, fallbackBase *url.URL, action, fallbackPath string) string {
+func resolveActionURL(base, fallbackBase *url.URL, action, fallbackPath string) (string, error) {
 	trimmed := strings.TrimSpace(action)
 	if trimmed == "" {
-		return joinEndpointURL(fallbackBase, fallbackPath)
+		return joinEndpointURL(fallbackBase, fallbackPath), nil
 	}
 	ref, err := url.Parse(trimmed)
 	if err != nil {
-		return joinEndpointURL(fallbackBase, fallbackPath)
+		return "", fmt.Errorf("parse form action %q: %w", trimmed, err)
 	}
 	if base != nil {
-		return base.ResolveReference(ref).String()
+		return base.ResolveReference(ref).String(), nil
 	}
-	return fallbackBase.ResolveReference(ref).String()
+	return fallbackBase.ResolveReference(ref).String(), nil
+}
+
+func effectivePort(u *url.URL) string {
+	if u == nil {
+		return ""
+	}
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
+	}
+}
+
+func sameOrigin(a, b *url.URL) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	hostA := a.Hostname()
+	hostB := b.Hostname()
+	if hostA == "" || !strings.EqualFold(hostA, hostB) {
+		return false
+	}
+	portA := effectivePort(a)
+	portB := effectivePort(b)
+	return portA != "" && portA == portB
+}
+
+func (c *Client) isAllowedOrigin(u *url.URL) bool {
+	return sameOrigin(u, c.baseURL) || sameOrigin(u, c.idURL)
+}
+
+func (c *Client) validateSignInDestination(rawURL, purpose string) error {
+	u, err := url.Parse(rawURL)
+	if err == nil && c.isAllowedOrigin(u) {
+		return nil
+	}
+	target := rawURL
+	if u != nil {
+		target = u.Redacted()
+	}
+	return c.scrubber.ScrubError(fmt.Errorf("%w: %s target %q", errDisallowedOrigin, purpose, target))
 }
 
 func isRedirectStatus(code int) bool {

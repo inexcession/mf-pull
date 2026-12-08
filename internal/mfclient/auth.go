@@ -70,7 +70,13 @@ func (c *Client) SignIn(ctx context.Context, creds secrets.Store) error {
 	}
 
 	form1 := extractForm(res1.body)
-	postURL := resolveActionURL(res1.finalURL, c.idURL, form1.action, c.endpoints.PasswordSubmitPath)
+	postURL, err := resolveActionURL(res1.finalURL, c.idURL, form1.action, c.endpoints.PasswordSubmitPath)
+	if err != nil {
+		return c.scrubber.ScrubError(err)
+	}
+	if err = c.validateSignInDestination(postURL, "password form"); err != nil {
+		return err
+	}
 
 	emailField := form1.emailField
 	if emailField == "" {
@@ -134,6 +140,15 @@ func (c *Client) submitTOTP(
 	creds secrets.Store,
 	totpPage httpResult,
 ) error {
+	totpForm := extractForm(totpPage.body)
+	totpPostURL, err := resolveActionURL(totpPage.finalURL, c.idURL, totpForm.action, c.endpoints.TOTPSubmitPath)
+	if err != nil {
+		return c.scrubber.ScrubError(err)
+	}
+	if err = c.validateSignInDestination(totpPostURL, "totp form"); err != nil {
+		return err
+	}
+
 	seed, err := creds.TOTPSeed(ctx)
 	if err != nil {
 		return c.scrubber.ScrubError(fmt.Errorf("retrieve totp seed: %w", err))
@@ -145,9 +160,6 @@ func (c *Client) submitTOTP(
 		return c.scrubber.ScrubError(fmt.Errorf("generate totp code: %w", err))
 	}
 	c.scrubber.Add(code)
-
-	totpForm := extractForm(totpPage.body)
-	totpPostURL := resolveActionURL(totpPage.finalURL, c.idURL, totpForm.action, c.endpoints.TOTPSubmitPath)
 
 	otpField := totpForm.otpField
 	if otpField == "" {

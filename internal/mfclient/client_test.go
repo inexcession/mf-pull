@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -19,16 +20,19 @@ import (
 )
 
 type stubSecretStore struct {
-	email     string
-	password  string
-	totpSeed  string
-	emailErr  error
-	passErr   error
-	seedErr   error
-	totpCalls atomic.Int32
+	email      string
+	password   string
+	totpSeed   string
+	emailErr   error
+	passErr    error
+	seedErr    error
+	emailCalls atomic.Int32
+	passCalls  atomic.Int32
+	totpCalls  atomic.Int32
 }
 
 func (s *stubSecretStore) Email(_ context.Context) (string, error) {
+	s.emailCalls.Add(1)
 	if s.emailErr != nil {
 		return "", s.emailErr
 	}
@@ -36,6 +40,7 @@ func (s *stubSecretStore) Email(_ context.Context) (string, error) {
 }
 
 func (s *stubSecretStore) Password(_ context.Context) (string, error) {
+	s.passCalls.Add(1)
 	if s.passErr != nil {
 		return "", s.passErr
 	}
@@ -791,6 +796,451 @@ func TestNewValidation(t *testing.T) {
 	if _, err := New(Config{Endpoints: Endpoints{BaseURL: "ftp://moneyforward.com"}}); err == nil {
 		t.Fatal("New() with ftp BaseURL succeeded, want error")
 	}
+}
+
+func TestSignIn_ApprovedFormDestinations(t *testing.T) {
+	fixedNow := time.Date(2026, 6, 1, 12, 0, 15, 0, time.UTC)
+	const (
+		userEmail    = "alice@example.com"
+		userPassword = "super-secret-password-99"
+		totpSeed     = "JBSWY3DPEHPK3PXP"
+	)
+
+	t.Run("relative password and totp actions", func(t *testing.T) {
+		var appSrv *httptest.Server
+		var passwordHit atomic.Bool
+		var totpHit atomic.Bool
+
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				_, _ = w.Write([]byte(`<form action="password" method="post"><input name="email"><input type="password" name="password"></form>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/password":
+				passwordHit.Store(true)
+				_, _ = w.Write([]byte(`<form action="/sign_in/totp" method="post"><input name="otp_attempt"></form>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/totp":
+				totpHit.Store(true)
+				http.Redirect(w, r, appSrv.URL+"/auth/callback", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer idSrv.Close()
+
+		appSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/auth/callback":
+				http.Redirect(w, r, "/accounts", http.StatusFound)
+			case "/accounts":
+				_, _ = w.Write([]byte(`<html><body data-mf-authenticated="true">OK</body></html>`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer appSrv.Close()
+
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   appSrv.URL,
+				IDBaseURL: idSrv.URL,
+			},
+			HTTPClient: newTestTLSClient(appSrv, idSrv),
+			Clock:      clock.NewFixed(fixedNow),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: totpSeed}
+		if signInErr := c.SignIn(t.Context(), creds); signInErr != nil {
+			t.Fatalf("SignIn() error = %v, want nil", signInErr)
+		}
+		if !passwordHit.Load() || !totpHit.Load() {
+			t.Fatalf("expected password and totp handlers hit (password=%v, totp=%v)", passwordHit.Load(), totpHit.Load())
+		}
+	})
+
+	t.Run("explicit configured IDBaseURL and BaseURL absolute actions", func(t *testing.T) {
+		var srvApp *httptest.Server
+		var srvID *httptest.Server
+		var passwordHit atomic.Bool
+		var totpHit atomic.Bool
+
+		srvID = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				_, _ = fmt.Fprintf(w, `<form action="%s/sign_in/password" method="post"><input name="email"><input type="password" name="password"></form>`, srvID.URL)
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/password":
+				passwordHit.Store(true)
+				_, _ = fmt.Fprintf(w, `<form action="%s/totp_submit" method="post"><input name="otp_attempt"></form>`, srvApp.URL)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srvID.Close()
+
+		srvApp = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/totp_submit":
+				totpHit.Store(true)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<html><body>Signed in</body></html>`))
+			case r.Method == http.MethodGet && r.URL.Path == "/accounts":
+				_, _ = w.Write([]byte(`<html><body data-mf-authenticated="true">OK</body></html>`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srvApp.Close()
+
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   srvApp.URL,
+				IDBaseURL: srvID.URL,
+			},
+			HTTPClient: newTestTLSClient(srvApp, srvID),
+			Clock:      clock.NewFixed(fixedNow),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: totpSeed}
+		if signInErr := c.SignIn(t.Context(), creds); signInErr != nil {
+			t.Fatalf("SignIn() error = %v, want nil", signInErr)
+		}
+		if !passwordHit.Load() || !totpHit.Load() {
+			t.Fatalf("expected password and totp handlers hit (password=%v, totp=%v)", passwordHit.Load(), totpHit.Load())
+		}
+	})
+
+	t.Run("explicit matching port on https default 443", func(t *testing.T) {
+		var sawPassword, sawTOTP, sawAccounts bool
+
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   "https://app.example.test",
+				IDBaseURL: "https://id.example.test",
+			},
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					switch {
+					case req.Method == http.MethodGet && req.URL.String() == "https://id.example.test/sign_in":
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       ioNopCloser(`<form action="https://id.example.test:443/sign_in/password"><input name="email"><input type="password" name="password"></form>`),
+							Header:     make(http.Header),
+							Request:    req,
+						}, nil
+					case req.Method == http.MethodPost && req.URL.String() == "https://id.example.test:443/sign_in/password":
+						sawPassword = true
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       ioNopCloser(`<form action="https://app.example.test:443/sign_in/totp"><input name="otp_attempt"></form>`),
+							Header:     make(http.Header),
+							Request:    req,
+						}, nil
+					case req.Method == http.MethodPost && req.URL.String() == "https://app.example.test:443/sign_in/totp":
+						sawTOTP = true
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       ioNopCloser(`<html><body>OK</body></html>`),
+							Header:     make(http.Header),
+							Request:    req,
+						}, nil
+					case req.Method == http.MethodGet && req.URL.String() == "https://app.example.test/accounts":
+						sawAccounts = true
+						return &http.Response{
+							StatusCode: http.StatusOK,
+							Body:       ioNopCloser(`<html><body data-mf-authenticated="true">OK</body></html>`),
+							Header:     make(http.Header),
+							Request:    req,
+						}, nil
+					default:
+						return nil, fmt.Errorf("unexpected request: %s %s", req.Method, req.URL.String())
+					}
+				}),
+			},
+			Clock: clock.NewFixed(fixedNow),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: totpSeed}
+		if signInErr := c.SignIn(t.Context(), creds); signInErr != nil {
+			t.Fatalf("SignIn() error = %v, want nil", signInErr)
+		}
+		if !sawPassword || !sawTOTP || !sawAccounts {
+			t.Fatalf("missing expected requests: password=%v totp=%v accounts=%v", sawPassword, sawTOTP, sawAccounts)
+		}
+	})
+}
+
+func TestSignIn_RejectedPasswordFormDestinations(t *testing.T) {
+	const registeredSecret = "registered-secret-value-xyz"
+
+	evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		t.Errorf("evil server unexpectedly received request: %s %s", r.Method, r.URL.String())
+	}))
+	defer evilSrv.Close()
+
+	evilURL, err := url.Parse(evilSrv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse(evilSrv.URL) error = %v", err)
+	}
+
+	var idHost string
+	var idPort string
+	var currentAction string
+
+	idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet && r.URL.Path == "/sign_in" {
+			_, _ = fmt.Fprintf(w, `<form action="%s" method="post"><input name="email"><input type="password" name="password"></form>`, currentAction)
+			return
+		}
+		t.Errorf("id server received unexpected request: %s %s", r.Method, r.URL.String())
+		http.NotFound(w, r)
+	}))
+	defer idSrv.Close()
+
+	idURL, err := url.Parse(idSrv.URL)
+	if err != nil {
+		t.Fatalf("url.Parse(idSrv.URL) error = %v", err)
+	}
+	idHost = idURL.Hostname()
+	idPort = idURL.Port()
+
+	differentPort := "65534"
+	if idPort == differentPort {
+		differentPort = "65533"
+	}
+
+	cases := []struct {
+		name   string
+		action string
+	}{
+		{
+			name:   "external origin",
+			action: evilSrv.URL + "/steal?secret=" + registeredSecret,
+		},
+		{
+			name:   "protocol-relative external origin",
+			action: "//" + evilURL.Host + "/steal?secret=" + registeredSecret,
+		},
+		{
+			name:   "scheme downgrade on same host",
+			action: "http://" + idURL.Host + "/steal?secret=" + registeredSecret,
+		},
+		{
+			name:   "different port on same host",
+			action: "https://" + idHost + ":" + differentPort + "/steal?secret=" + registeredSecret,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			currentAction = tc.action
+			scrubber := redact.NewScrubber()
+			scrubber.Add(registeredSecret)
+
+			c, newErr := New(Config{
+				Endpoints:  Endpoints{BaseURL: idSrv.URL},
+				HTTPClient: newTestTLSClient(idSrv, evilSrv),
+				Scrubber:   scrubber,
+			})
+			if newErr != nil {
+				t.Fatalf("New() error = %v", newErr)
+			}
+
+			creds := &stubSecretStore{
+				email:    "alice@example.com",
+				password: "super-secret-password",
+				totpSeed: "JBSWY3DPEHPK3PXP",
+			}
+
+			signInErr := c.SignIn(t.Context(), creds)
+			if !errors.Is(signInErr, errDisallowedOrigin) {
+				t.Fatalf("SignIn() error = %v, want %v", signInErr, errDisallowedOrigin)
+			}
+			if strings.Contains(signInErr.Error(), registeredSecret) {
+				t.Fatalf("error leaked registered secret: %s", signInErr.Error())
+			}
+			if !strings.Contains(signInErr.Error(), "[REDACTED]") {
+				t.Fatalf("error should contain [REDACTED]: %s", signInErr.Error())
+			}
+			if creds.emailCalls.Load() != 0 || creds.passCalls.Load() != 0 || creds.totpCalls.Load() != 0 {
+				t.Fatalf("credentials accessed despite rejected destination: email=%d pass=%d totp=%d",
+					creds.emailCalls.Load(), creds.passCalls.Load(), creds.totpCalls.Load())
+			}
+		})
+	}
+}
+
+func TestSignIn_RejectedTOTPFormDestination(t *testing.T) {
+	var evilCalls atomic.Int32
+	evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		evilCalls.Add(1)
+		t.Errorf("evil server unexpectedly received request: %s %s", r.Method, r.URL.String())
+	}))
+	defer evilSrv.Close()
+
+	idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+			_, _ = w.Write([]byte(`<form action="/sign_in/password" method="post"><input name="email"><input type="password" name="password"></form>`))
+		case r.Method == http.MethodPost && r.URL.Path == "/sign_in/password":
+			_, _ = fmt.Fprintf(w, `<form action="%s/steal-totp" method="post"><input name="otp_attempt"></form>`, evilSrv.URL)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer idSrv.Close()
+
+	c, err := New(Config{
+		Endpoints:  Endpoints{BaseURL: idSrv.URL},
+		HTTPClient: newTestTLSClient(idSrv, evilSrv),
+	})
+	if err != nil {
+		t.Fatalf("New() error = %v", err)
+	}
+
+	creds := &stubSecretStore{
+		email:    "alice@example.com",
+		password: "super-secret-password",
+		totpSeed: "JBSWY3DPEHPK3PXP",
+	}
+
+	signInErr := c.SignIn(t.Context(), creds)
+	if !errors.Is(signInErr, errDisallowedOrigin) {
+		t.Fatalf("SignIn() error = %v, want %v", signInErr, errDisallowedOrigin)
+	}
+	if evilCalls.Load() != 0 {
+		t.Fatalf("evil server received %d requests, want 0", evilCalls.Load())
+	}
+	if creds.totpCalls.Load() != 0 {
+		t.Fatalf("TOTPSeed calls = %d, want 0", creds.totpCalls.Load())
+	}
+}
+
+func TestSignIn_RejectedRedirects(t *testing.T) {
+	fixedNow := time.Date(2026, 6, 1, 12, 0, 15, 0, time.UTC)
+
+	t.Run("GET /sign_in redirects to external origin", func(t *testing.T) {
+		var evilCalls atomic.Int32
+		evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+			evilCalls.Add(1)
+		}))
+		defer evilSrv.Close()
+
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, evilSrv.URL+"/phish", http.StatusFound)
+		}))
+		defer idSrv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: idSrv.URL},
+			HTTPClient: newTestTLSClient(idSrv, evilSrv),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		creds := &stubSecretStore{email: "alice@example.com", password: "pw", totpSeed: "JBSWY3DPEHPK3PXP"}
+		signInErr := c.SignIn(t.Context(), creds)
+		if !errors.Is(signInErr, errDisallowedOrigin) {
+			t.Fatalf("SignIn() error = %v, want %v", signInErr, errDisallowedOrigin)
+		}
+		if errors.Is(signInErr, ErrTransportInterrupted) {
+			t.Fatalf("SignIn() error should not wrap ErrTransportInterrupted: %v", signInErr)
+		}
+		if evilCalls.Load() != 0 {
+			t.Fatalf("evil server received %d requests, want 0", evilCalls.Load())
+		}
+	})
+
+	t.Run("POST /sign_in/password 307 redirects to external origin", func(t *testing.T) {
+		var evilCalls atomic.Int32
+		evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+			evilCalls.Add(1)
+		}))
+		defer evilSrv.Close()
+
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				_, _ = w.Write([]byte(`<form action="/sign_in/password" method="post"><input name="email"><input type="password" name="password"></form>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/password":
+				http.Redirect(w, r, evilSrv.URL+"/steal-pw", http.StatusTemporaryRedirect)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer idSrv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: idSrv.URL},
+			HTTPClient: newTestTLSClient(idSrv, evilSrv),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		creds := &stubSecretStore{email: "alice@example.com", password: "pw", totpSeed: "JBSWY3DPEHPK3PXP"}
+		signInErr := c.SignIn(t.Context(), creds)
+		if !errors.Is(signInErr, errDisallowedOrigin) {
+			t.Fatalf("SignIn() error = %v, want %v", signInErr, errDisallowedOrigin)
+		}
+		if errors.Is(signInErr, ErrTransportInterrupted) {
+			t.Fatalf("SignIn() error should not wrap ErrTransportInterrupted: %v", signInErr)
+		}
+		if evilCalls.Load() != 0 {
+			t.Fatalf("evil server received %d requests, want 0", evilCalls.Load())
+		}
+	})
+
+	t.Run("POST /sign_in/totp 302 redirects to external origin", func(t *testing.T) {
+		var evilCalls atomic.Int32
+		evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+			evilCalls.Add(1)
+		}))
+		defer evilSrv.Close()
+
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				_, _ = w.Write([]byte(`<form action="/sign_in/password" method="post"><input name="email"><input type="password" name="password"></form>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/password":
+				_, _ = w.Write([]byte(`<form action="/sign_in/totp" method="post"><input name="otp_attempt"></form>`))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/totp":
+				http.Redirect(w, r, evilSrv.URL+"/steal-totp", http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer idSrv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: idSrv.URL},
+			HTTPClient: newTestTLSClient(idSrv, evilSrv),
+			Clock:      clock.NewFixed(fixedNow),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		creds := &stubSecretStore{email: "alice@example.com", password: "pw", totpSeed: "JBSWY3DPEHPK3PXP"}
+		signInErr := c.SignIn(t.Context(), creds)
+		if !errors.Is(signInErr, errDisallowedOrigin) {
+			t.Fatalf("SignIn() error = %v, want %v", signInErr, errDisallowedOrigin)
+		}
+		if errors.Is(signInErr, ErrTransportInterrupted) {
+			t.Fatalf("SignIn() error should not wrap ErrTransportInterrupted: %v", signInErr)
+		}
+		if evilCalls.Load() != 0 {
+			t.Fatalf("evil server received %d requests, want 0", evilCalls.Load())
+		}
+	})
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)
