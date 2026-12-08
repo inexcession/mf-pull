@@ -1238,6 +1238,134 @@ func TestEnvFileLoading(t *testing.T) {
 			t.Errorf("output unexpectedly contained dummy secret %q", dummySecret)
 		}
 	})
+
+	t.Run("default .env named pipe with no writer returns exit code 1 promptly", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		fifoPath := filepath.Join(workDir, ".env")
+		if mkErr := syscall.Mkfifo(fifoPath, 0o600); mkErr != nil {
+			t.Fatalf("Mkfifo: %v", mkErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		start := time.Now()
+		code := run(
+			t.Context(),
+			[]string{"status", "-state-dir", t.TempDir()},
+			&stdout,
+			&stderr,
+		)
+		elapsed := time.Since(start)
+		if code != exitRuntime {
+			t.Fatalf("status with fifo .env exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("status with fifo .env took %v, expected < 200ms without blocking", elapsed)
+		}
+		if !strings.Contains(stderr.String(), "not a regular file") {
+			t.Errorf("expected non-regular file error in stderr, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("explicit -env-file named pipe with no writer returns exit code 1 promptly", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		fifoPath := filepath.Join(t.TempDir(), "mf.env.fifo")
+		if mkErr := syscall.Mkfifo(fifoPath, 0o600); mkErr != nil {
+			t.Fatalf("Mkfifo: %v", mkErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		start := time.Now()
+		code := run(
+			t.Context(),
+			[]string{"status", "-state-dir", t.TempDir(), "-env-file", fifoPath},
+			&stdout,
+			&stderr,
+		)
+		elapsed := time.Since(start)
+		if code != exitRuntime {
+			t.Fatalf("status with explicit fifo -env-file exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+		if elapsed >= 200*time.Millisecond {
+			t.Fatalf("status with explicit fifo -env-file took %v, expected < 200ms without blocking", elapsed)
+		}
+		if !strings.Contains(stderr.String(), "not a regular file") {
+			t.Errorf("expected non-regular file error in stderr, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("oversized explicit env-file returns exit code 1", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		envPath := filepath.Join(t.TempDir(), "oversized.env")
+		f, createErr := os.Create(envPath)
+		if createErr != nil {
+			t.Fatalf("os.Create: %v", createErr)
+		}
+		if truncErr := f.Truncate(maxEnvBytes + 1); truncErr != nil {
+			_ = f.Close()
+			t.Fatalf("Truncate: %v", truncErr)
+		}
+		_ = f.Close()
+
+		var stdout, stderr bytes.Buffer
+		code := run(
+			t.Context(),
+			[]string{"status", "-state-dir", t.TempDir(), "-env-file", envPath},
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Fatalf("oversized -env-file exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "exceeds maximum allowed size") {
+			t.Errorf("expected size-exceeded error in stderr, got: %s", stderr.String())
+		}
+	})
+
+	t.Run("default .env directory is ignored", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		if mkErr := os.Mkdir(filepath.Join(workDir, ".env"), 0o700); mkErr != nil {
+			t.Fatalf("Mkdir .env: %v", mkErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run(
+			t.Context(),
+			[]string{"status", "-state-dir", t.TempDir()},
+			&stdout,
+			&stderr,
+		)
+		if code != exitSuccess {
+			t.Fatalf("status with directory .env exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+	})
+
+	t.Run("explicit -env-file directory returns exit code 1", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		envDir := filepath.Join(t.TempDir(), "envdir")
+		if mkErr := os.Mkdir(envDir, 0o700); mkErr != nil {
+			t.Fatalf("Mkdir envdir: %v", mkErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run(
+			t.Context(),
+			[]string{"status", "-state-dir", t.TempDir(), "-env-file", envDir},
+			&stdout,
+			&stderr,
+		)
+		if code != exitRuntime {
+			t.Fatalf("status with directory -env-file exit code = %d, want %d; stderr=%s", code, exitRuntime, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "is a directory") {
+			t.Errorf("expected directory error in stderr, got: %s", stderr.String())
+		}
+	})
 }
 
 func TestStateLockSerialization(t *testing.T) {

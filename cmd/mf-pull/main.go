@@ -38,6 +38,7 @@ const (
 
 	defaultTimeout = 60 * time.Second
 	maxImportBytes = 10 << 20 // 10 MiB
+	maxEnvBytes    = 1 << 20  // 1 MiB
 )
 
 var errImportTooLarge = errors.New("session cookies input exceeds maximum allowed size")
@@ -237,26 +238,34 @@ func applyEnvDefaults(cfg *cliConfig, setFlags map[string]bool) {
 
 func loadEnvConfig(ctx context.Context, envFile string, logger *slog.Logger, scrubber *redact.Scrubber) error {
 	path := strings.TrimSpace(envFile)
-	if path == "" {
-		info, err := os.Stat(".env")
-		if err != nil {
-			if os.IsNotExist(err) {
-				return nil
-			}
-			return fmt.Errorf("stat .env: %w", err)
-		}
-		if info.IsDir() {
-			return nil
-		}
+	explicit := path != ""
+	if !explicit {
 		path = ".env"
 	}
 
-	info, err := os.Stat(path)
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		if !explicit && errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("open env file %q: %w", path, err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	info, err := f.Stat()
 	if err != nil {
 		return fmt.Errorf("stat env file %q: %w", path, err)
 	}
 	if info.IsDir() {
+		if !explicit {
+			return nil
+		}
 		return fmt.Errorf("env file %q is a directory", path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("env file %q is not a regular file", path)
 	}
 	if perm := info.Mode().Perm(); (perm & 0o077) != 0 {
 		logger.WarnContext(ctx, "env file has group or world permissions; recommend chmod 600",
@@ -264,10 +273,16 @@ func loadEnvConfig(ctx context.Context, envFile string, logger *slog.Logger, scr
 			slog.String("mode", fmt.Sprintf("%04o", perm)),
 		)
 	}
+	if info.Size() > maxEnvBytes {
+		return fmt.Errorf("env file %q exceeds maximum allowed size", path)
+	}
 
-	raw, readErr := os.ReadFile(path)
+	raw, readErr := io.ReadAll(io.LimitReader(f, maxEnvBytes+1))
 	if readErr != nil {
 		return fmt.Errorf("read env file %q: %w", path, readErr)
+	}
+	if int64(len(raw)) > maxEnvBytes {
+		return fmt.Errorf("env file %q exceeds maximum allowed size", path)
 	}
 
 	envMap, parseErr := godotenv.UnmarshalBytes(raw)
