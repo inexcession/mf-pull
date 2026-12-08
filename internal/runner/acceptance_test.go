@@ -122,6 +122,7 @@ const (
 	verifyRedirectSignIn verifyBehavior = iota
 	verifyHTTP200SignIn
 	verifyChallenge
+	verifyRateLimit429
 )
 
 type signInBehavior int
@@ -312,6 +313,13 @@ func (f *fakeMFServer) handleVerify(w http.ResponseWriter, r *http.Request) {
 	behavior := f.verifyBehavior
 	basePath := strings.TrimRight(f.basePath, "/")
 	f.mu.Unlock()
+
+	if behavior == verifyRateLimit429 {
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `<!doctype html><html><head><title>429 Too Many Requests</title></head><body>Rate limit exceeded; please retry login later.</body></html>`)
+		return
+	}
 
 	if cookieVal, ok := f.hasValidCookie(r); ok {
 		f.mu.Lock()
@@ -2079,5 +2087,51 @@ func TestAcceptance_Gateway502MentioningCAPTCHABlocksSameDayRerun(t *testing.T) 
 	h.srv.mu.Unlock()
 	if postsAfterR2 != 1 {
 		t.Fatalf("postCalls after 2nd Run = %d, want 1", postsAfterR2)
+	}
+}
+
+func TestAcceptance_VerifyRateLimit429DoesNotReauthOrRefresh(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := newAcceptanceHarness(t, start)
+	const initialCookie = "saved-cookie-verify-429"
+	h.srv.SetValidSession(initialCookie)
+	h.srv.SetVerifyBehavior(verifyRateLimit429)
+	seedCookie(t, h, initialCookie)
+
+	r := h.newRunner(t, nil)
+	res, err := r.Run(t.Context())
+	if err == nil {
+		t.Fatal("Run error = nil, want non-nil error on HTTP 429")
+	}
+	if errors.Is(err, mfclient.ErrSessionExpired) {
+		t.Fatalf("Run error = %v, should not wrap ErrSessionExpired", err)
+	}
+	if res.Outcome != OutcomeFailed {
+		t.Fatalf("Outcome = %q, want %q", res.Outcome, OutcomeFailed)
+	}
+
+	h.srv.mu.Lock()
+	verifies := h.srv.verifyCalls
+	signInGets := h.srv.signInGetCalls
+	pwPosts := h.srv.passwordPostCalls
+	totpPosts := h.srv.totpPostCalls
+	refreshes := h.srv.refreshCalls
+	posts := h.srv.postCalls
+	h.srv.mu.Unlock()
+
+	if verifies != 1 {
+		t.Fatalf("verifyCalls = %d, want 1", verifies)
+	}
+	if signInGets != 0 || pwPosts != 0 || totpPosts != 0 {
+		t.Fatalf("unexpected sign-in requests: get=%d pw=%d totp=%d", signInGets, pwPosts, totpPosts)
+	}
+	if h.creds.emailCalls.Load() != 0 || h.creds.passwordCalls.Load() != 0 || h.creds.totpCalls.Load() != 0 {
+		t.Fatalf("unexpected credential reads: email=%d pw=%d totp=%d",
+			h.creds.emailCalls.Load(), h.creds.passwordCalls.Load(), h.creds.totpCalls.Load())
+	}
+	if refreshes != 0 || posts != 0 {
+		t.Fatalf("unexpected refresh/POST requests: refreshes=%d posts=%d", refreshes, posts)
 	}
 }

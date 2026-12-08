@@ -27,7 +27,7 @@ func (c *Client) CheckSession(ctx context.Context) error {
 		return ErrSessionExpired
 	}
 
-	if res.statusCode >= http.StatusInternalServerError {
+	if res.statusCode == http.StatusTooManyRequests || res.statusCode >= http.StatusInternalServerError {
 		return c.scrubber.ScrubError(fmt.Errorf("check session failed with status %d", res.statusCode))
 	}
 

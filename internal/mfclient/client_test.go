@@ -245,6 +245,37 @@ func TestCheckSession(t *testing.T) {
 			t.Fatalf("CheckSession() error = %v, want status 502", err)
 		}
 	})
+
+	t.Run("429 Too Many Requests returns service error", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = w.Write([]byte(`<html><head><title>429 Too Many Requests</title></head><body>Rate limit exceeded; please retry login later.</body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: srv.URL},
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		err = c.CheckSession(t.Context())
+		if err == nil {
+			t.Fatal("CheckSession() error = nil, want non-nil service error")
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("CheckSession() error = %v, should not be ErrSessionExpired", err)
+		}
+		if errors.Is(err, ErrInteractiveChallenge) {
+			t.Fatalf("CheckSession() error = %v, should not be ErrInteractiveChallenge", err)
+		}
+		if !strings.Contains(err.Error(), "429") {
+			t.Fatalf("CheckSession() error = %v, want status 429", err)
+		}
+	})
 }
 
 func TestSignIn_FullFlowWithTOTPAndCookieRotation(t *testing.T) {
