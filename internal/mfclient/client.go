@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
@@ -109,7 +110,7 @@ func New(cfg Config) (*Client, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 
-	jar, err := newTrackedJar(baseURL, idURL, cfg.InitialCookies, clk, scrubber)
+	jar, err := newTrackedJar(baseURL, cfg.InitialCookies, clk, scrubber)
 	if err != nil {
 		return nil, err
 	}
@@ -527,7 +528,6 @@ type trackedJar struct {
 
 func newTrackedJar(
 	baseURL *url.URL,
-	idURL *url.URL,
 	initial []state.StoredCookie,
 	clk clock.Clock,
 	scrubber *redact.Scrubber,
@@ -552,46 +552,65 @@ func newTrackedJar(
 		if sc.Value != "" {
 			scrubber.Add(sc.Value)
 		}
-		if !sc.Expires.IsZero() && sc.Expires.Before(now) {
+		if !sc.Expires.IsZero() && !sc.Expires.After(now) {
 			continue
+		}
+
+		rawDomain := strings.TrimSpace(sc.Domain)
+		var domain string
+		var hostOnly bool
+		if rawDomain == "" {
+			domain = strings.ToLower(baseURL.Hostname())
+			hostOnly = true
+		} else {
+			domain = strings.ToLower(strings.TrimPrefix(rawDomain, "."))
+			hostOnly = sc.HostOnly || net.ParseIP(domain) != nil
+		}
+		if domain == "" {
+			continue
+		}
+
+		cookiePath := sc.Path
+		if cookiePath == "" || !strings.HasPrefix(cookiePath, "/") {
+			cookiePath = "/"
 		}
 
 		//nolint:gosec // G124: reconstructs persisted cookie using its stored Secure, HttpOnly, and SameSite attributes
 		hc := &http.Cookie{
 			Name:     sc.Name,
 			Value:    sc.Value,
-			Path:     sc.Path,
-			Domain:   sc.Domain,
-			Expires:  sc.Expires,
+			Path:     cookiePath,
 			Secure:   sc.Secure,
 			HttpOnly: sc.HttpOnly,
 			SameSite: sc.SameSite,
 		}
-
-		if sc.Domain == "" {
-			tj.SetCookies(baseURL, []*http.Cookie{hc})
-			continue
+		if !hostOnly {
+			hc.Domain = domain
+		}
+		if !sc.Expires.IsZero() && sc.Expires.After(now) {
+			hc.Expires = time.Now().UTC().Add(sc.Expires.Sub(now))
 		}
 
-		applied := false
-		if cookieDomainMatchesURL(sc.Domain, baseURL) {
-			tj.SetCookies(baseURL, []*http.Cookie{hc})
-			applied = true
+		scheme := baseURL.Scheme
+		if sc.Secure || scheme == "" {
+			scheme = "https"
 		}
-		if !strings.EqualFold(idURL.Hostname(), baseURL.Hostname()) && cookieDomainMatchesURL(sc.Domain, idURL) {
-			tj.SetCookies(idURL, []*http.Cookie{hc})
-			applied = true
+		tj.underlying.SetCookies(&url.URL{
+			Scheme: scheme,
+			Host:   urlHost(domain),
+			Path:   cookiePath,
+		}, []*http.Cookie{hc})
+
+		key := cookieKey{
+			domain: domain,
+			path:   cookiePath,
+			name:   sc.Name,
 		}
-		if !applied {
-			keyDomain := strings.ToLower(strings.TrimPrefix(sc.Domain, "."))
-			path := sc.Path
-			if path == "" {
-				path = "/"
-			}
-			stored := sc
-			stored.Path = path
-			tj.cookies[cookieKey{domain: keyDomain, path: path, name: sc.Name}] = stored
-		}
+		normalized := sc
+		normalized.Domain = domain
+		normalized.HostOnly = hostOnly
+		normalized.Path = cookiePath
+		tj.cookies[key] = normalized
 	}
 
 	return tj, nil
@@ -612,19 +631,19 @@ func (j *trackedJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			j.scrubber.Add(c.Value)
 		}
 
-		keyDomain := strings.ToLower(strings.TrimPrefix(c.Domain, "."))
-		if keyDomain == "" && u != nil {
-			keyDomain = strings.ToLower(u.Hostname())
+		keyDomain, hostOnly, ok := resolveCookieDomain(c.Domain, u)
+		if !ok {
+			continue
 		}
 
-		path := c.Path
-		if path == "" {
-			path = "/"
+		cookiePath := c.Path
+		if cookiePath == "" || !strings.HasPrefix(cookiePath, "/") {
+			cookiePath = defaultCookiePath(u)
 		}
 
 		key := cookieKey{
 			domain: keyDomain,
-			path:   path,
+			path:   cookiePath,
 			name:   c.Name,
 		}
 
@@ -638,16 +657,12 @@ func (j *trackedJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			continue
 		}
 
-		storedDomain := c.Domain
-		if storedDomain == "" {
-			storedDomain = keyDomain
-		}
-
 		j.cookies[key] = state.StoredCookie{
 			Name:     c.Name,
 			Value:    c.Value,
-			Path:     path,
-			Domain:   storedDomain,
+			Path:     cookiePath,
+			Domain:   keyDomain,
+			HostOnly: hostOnly,
 			Expires:  expires,
 			Secure:   c.Secure,
 			HttpOnly: c.HttpOnly,
@@ -688,16 +703,63 @@ func (j *trackedJar) export() []state.StoredCookie {
 	return out
 }
 
-func cookieDomainMatchesURL(domain string, u *url.URL) bool {
+func defaultCookiePath(u *url.URL) string {
+	if u == nil || u.Path == "" || !strings.HasPrefix(u.Path, "/") {
+		return "/"
+	}
+	i := strings.LastIndex(u.Path, "/")
+	if i <= 0 {
+		return "/"
+	}
+	return u.Path[:i]
+}
+
+func resolveCookieDomain(rawDomain string, u *url.URL) (domain string, hostOnly bool, ok bool) {
 	if u == nil {
-		return false
+		return "", false, false
 	}
-	d := strings.ToLower(strings.TrimPrefix(domain, "."))
-	h := strings.ToLower(u.Hostname())
-	if d == "" || h == "" {
-		return false
+	host := strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", false, false
 	}
-	return h == d || strings.HasSuffix(h, "."+d)
+
+	trimmed := strings.TrimSpace(rawDomain)
+	if trimmed == "" {
+		return host, true, true
+	}
+
+	domain = strings.ToLower(strings.TrimPrefix(trimmed, "."))
+	if domain == "" || strings.HasPrefix(domain, ".") {
+		return "", false, false
+	}
+
+	if net.ParseIP(domain) != nil || net.ParseIP(host) != nil {
+		if host != domain {
+			return "", false, false
+		}
+		return domain, true, true
+	}
+
+	if host != domain && !strings.HasSuffix(host, "."+domain) {
+		return "", false, false
+	}
+
+	ps := publicsuffix.List.PublicSuffix(domain)
+	if ps == domain {
+		if host != domain {
+			return "", false, false
+		}
+		return domain, true, true
+	}
+
+	return domain, false, true
+}
+
+func urlHost(domain string) string {
+	if strings.Contains(domain, ":") && !strings.HasPrefix(domain, "[") {
+		return "[" + domain + "]"
+	}
+	return domain
 }
 
 var _ http.CookieJar = (*trackedJar)(nil)

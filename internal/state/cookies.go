@@ -20,6 +20,7 @@ type StoredCookie struct {
 	Value    string        `json:"value"`
 	Path     string        `json:"path,omitempty"`
 	Domain   string        `json:"domain,omitempty"`
+	HostOnly bool          `json:"host_only,omitempty"`
 	Expires  time.Time     `json:"expires,omitempty"`
 	Secure   bool          `json:"secure,omitempty"`
 	HttpOnly bool          `json:"http_only,omitempty"` //nolint:revive // Matches net/http.Cookie and required API contract.

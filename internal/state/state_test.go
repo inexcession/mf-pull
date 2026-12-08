@@ -196,6 +196,78 @@ func TestCookieStoreLoadMissingEmptyAndInsecurePermissions(t *testing.T) {
 	}
 }
 
+func TestCookieStoreHostOnlyAndLegacyJSON(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	store := NewCookieStore(dir)
+
+	want := []StoredCookie{
+		{
+			Name:     "host_sid",
+			Value:    "v1",
+			Path:     "/sign_in",
+			Domain:   "app.example.test",
+			HostOnly: true,
+			Expires:  time.Date(2027, 2, 3, 4, 5, 6, 0, time.UTC),
+			Secure:   true,
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+		},
+		{
+			Name:     "domain_sid",
+			Value:    "v2",
+			Path:     "/",
+			Domain:   "example.test",
+			HostOnly: false,
+		},
+	}
+
+	if err := store.Save(want); err != nil {
+		t.Fatalf("Save: %v", err)
+	}
+	got, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load roundtrip: %v", err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("Load roundtrip = %+v, want %+v", got, want)
+	}
+
+	// Legacy JSON without host_only field should load with HostOnly: false.
+	legacyJSON := `[
+  {
+    "name": "legacy_session",
+    "value": "legacy-val",
+    "path": "/",
+    "domain": "moneyforward.com",
+    "secure": true,
+    "http_only": true
+  }
+]`
+	if err = os.WriteFile(store.Path(), []byte(legacyJSON), FileMode); err != nil {
+		t.Fatalf("WriteFile legacy JSON: %v", err)
+	}
+	gotLegacy, err := store.Load()
+	if err != nil {
+		t.Fatalf("Load legacy JSON: %v", err)
+	}
+	wantLegacy := []StoredCookie{
+		{
+			Name:     "legacy_session",
+			Value:    "legacy-val",
+			Path:     "/",
+			Domain:   "moneyforward.com",
+			HostOnly: false,
+			Secure:   true,
+			HttpOnly: true,
+		},
+	}
+	if !reflect.DeepEqual(gotLegacy, wantLegacy) {
+		t.Fatalf("Load legacy JSON = %+v, want %+v", gotLegacy, wantLegacy)
+	}
+}
+
 func TestTryAcquireLockOverlapAndConcurrency(t *testing.T) {
 	t.Parallel()
 

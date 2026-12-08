@@ -1866,3 +1866,198 @@ type stringReadCloser struct {
 }
 
 func (*stringReadCloser) Close() error { return nil }
+
+func doTestRequest(t *testing.T, c *Client, method, rawURL string) string {
+	t.Helper()
+	req, err := http.NewRequestWithContext(t.Context(), method, rawURL, nil)
+	if err != nil {
+		t.Fatalf("http.NewRequestWithContext(%s %s): %v", method, rawURL, err)
+	}
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		t.Fatalf("httpClient.Do(%s %s): %v", method, rawURL, err)
+	}
+	_ = resp.Body.Close()
+	return resp.Header.Get("X-Seen-Cookie")
+}
+
+func TestCookieScopeAndDefaultPathAcrossReload(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2020, 3, 15, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFixed(fixedNow)
+
+	makeClient := func(initial []state.StoredCookie, setCookiesByPath map[string][]string) *Client {
+		t.Helper()
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   "https://app.example.test",
+				IDBaseURL: "https://id.example.test",
+			},
+			Clock:          clk,
+			InitialCookies: initial,
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					hdr := make(http.Header)
+					hdr.Set("X-Seen-Cookie", req.Header.Get("Cookie"))
+					for _, sc := range setCookiesByPath[req.URL.Host+req.URL.Path] {
+						hdr.Add("Set-Cookie", sc)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       ioNopCloser("ok"),
+						Header:     hdr,
+						Request:    req,
+					}, nil
+				}),
+			},
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		return c
+	}
+
+	t.Run("host-only vs domain cookie scope across reload", func(t *testing.T) {
+		c1 := makeClient(nil, map[string][]string{
+			"app.example.test/accounts": {
+				"host_only=hval; Path=/; HttpOnly; Secure",
+				"shared=sval; Domain=example.test; Path=/; Secure",
+				"rejected_ps=bad; Domain=test; Path=/",
+				"rejected_other=bad; Domain=other.test; Path=/",
+			},
+		})
+
+		doTestRequest(t, c1, http.MethodGet, "https://app.example.test/accounts")
+		exported := c1.ExportCookies()
+		if len(exported) != 2 {
+			t.Fatalf("ExportCookies() len = %d, want 2 (%+v)", len(exported), exported)
+		}
+
+		// Reload into a fresh Client using exported cookies.
+		c2 := makeClient(exported, nil)
+
+		if got := doTestRequest(t, c2, http.MethodGet, "https://app.example.test/accounts"); got != "host_only=hval; shared=sval" {
+			t.Fatalf("app.example.test Cookie = %q, want %q", got, "host_only=hval; shared=sval")
+		}
+		if got := doTestRequest(t, c2, http.MethodGet, "https://sub.app.example.test/accounts"); got != "shared=sval" {
+			t.Fatalf("sub.app.example.test Cookie = %q, want %q", got, "shared=sval")
+		}
+		if got := doTestRequest(t, c2, http.MethodGet, "https://id.example.test/sign_in"); got != "shared=sval" {
+			t.Fatalf("id.example.test Cookie = %q, want %q", got, "shared=sval")
+		}
+		if got := doTestRequest(t, c2, http.MethodGet, "https://example.test/"); got != "shared=sval" {
+			t.Fatalf("example.test Cookie = %q, want %q", got, "shared=sval")
+		}
+	})
+
+	t.Run("default path from request URL, reload, rotation, and deletion", func(t *testing.T) {
+		c1 := makeClient(nil, map[string][]string{
+			"app.example.test/sign_in/password": {
+				"step=v1; HttpOnly; Secure",
+			},
+		})
+
+		doTestRequest(t, c1, http.MethodPost, "https://app.example.test/sign_in/password")
+		exported := c1.ExportCookies()
+		if len(exported) != 1 {
+			t.Fatalf("ExportCookies() len = %d, want 1 (%+v)", len(exported), exported)
+		}
+		if exported[0].Path != "/sign_in" || !exported[0].HostOnly || exported[0].Domain != "app.example.test" {
+			t.Fatalf("exported cookie = %+v, want Path=/sign_in HostOnly=true Domain=app.example.test", exported[0])
+		}
+
+		// Reload and verify path matching.
+		c2 := makeClient(exported, map[string][]string{
+			"app.example.test/sign_in/totp": {
+				"step=v2; HttpOnly; Secure",
+			},
+		})
+		if got := doTestRequest(t, c2, http.MethodGet, "https://app.example.test/accounts"); got != "" {
+			t.Fatalf("/accounts Cookie = %q, want empty", got)
+		}
+		if got := doTestRequest(t, c2, http.MethodGet, "https://app.example.test/sign_in"); got != "step=v1" {
+			t.Fatalf("/sign_in Cookie = %q, want %q", got, "step=v1")
+		}
+		if got := doTestRequest(t, c2, http.MethodPost, "https://app.example.test/sign_in/totp"); got != "step=v1" {
+			t.Fatalf("/sign_in/totp Cookie = %q, want %q", got, "step=v1")
+		}
+
+		// Verify rotation updated the single /sign_in cookie cleanly.
+		rotated := c2.ExportCookies()
+		if len(rotated) != 1 || rotated[0].Value != "v2" || rotated[0].Path != "/sign_in" {
+			t.Fatalf("rotated cookies = %+v, want single step=v2 at /sign_in", rotated)
+		}
+
+		// Delete from /sign_in/totp without Path using Max-Age=-1.
+		c3 := makeClient(rotated, map[string][]string{
+			"app.example.test/sign_in/totp": {
+				"step=; Max-Age=-1",
+			},
+		})
+		doTestRequest(t, c3, http.MethodPost, "https://app.example.test/sign_in/totp")
+		if afterDel := c3.ExportCookies(); len(afterDel) != 0 {
+			t.Fatalf("ExportCookies() after deletion = %+v, want empty", afterDel)
+		}
+		if got := doTestRequest(t, c3, http.MethodGet, "https://app.example.test/sign_in"); got != "" {
+			t.Fatalf("/sign_in Cookie after deletion = %q, want empty", got)
+		}
+	})
+
+	t.Run("legacy cookies without host_only and with FixedClock in the past", func(t *testing.T) {
+		legacyCookies := []state.StoredCookie{
+			{
+				Name:    "legacy_no_domain",
+				Value:   "v_nodom",
+				Path:    "",
+				Expires: fixedNow.Add(2 * time.Hour),
+				Secure:  true,
+			},
+			{
+				Name:    "legacy_domain",
+				Value:   "v_dom",
+				Path:    "/",
+				Domain:  "example.test",
+				Expires: fixedNow.Add(2 * time.Hour),
+				Secure:  true,
+			},
+			{
+				Name:    "legacy_dot_domain",
+				Value:   "v_dot",
+				Path:    "/",
+				Domain:  ".example.test",
+				Expires: fixedNow.Add(2 * time.Hour),
+				Secure:  true,
+			},
+		}
+
+		c := makeClient(legacyCookies, nil)
+
+		if got := doTestRequest(t, c, http.MethodGet, "https://app.example.test/accounts"); got != "legacy_no_domain=v_nodom; legacy_domain=v_dom; legacy_dot_domain=v_dot" {
+			t.Fatalf("app.example.test Cookie = %q", got)
+		}
+		if got := doTestRequest(t, c, http.MethodGet, "https://id.example.test/sign_in"); got != "legacy_domain=v_dom; legacy_dot_domain=v_dot" {
+			t.Fatalf("id.example.test Cookie = %q", got)
+		}
+		if got := doTestRequest(t, c, http.MethodGet, "https://example.test/"); got != "legacy_domain=v_dom; legacy_dot_domain=v_dot" {
+			t.Fatalf("example.test Cookie = %q", got)
+		}
+
+		exported := c.ExportCookies()
+		if len(exported) != 3 {
+			t.Fatalf("ExportCookies() len = %d, want 3 (%+v)", len(exported), exported)
+		}
+		for _, sc := range exported {
+			switch sc.Name {
+			case "legacy_no_domain":
+				if sc.Domain != "app.example.test" || !sc.HostOnly || sc.Path != "/" {
+					t.Fatalf("normalized legacy_no_domain = %+v", sc)
+				}
+			case "legacy_domain", "legacy_dot_domain":
+				if sc.Domain != "example.test" || sc.HostOnly || sc.Path != "/" {
+					t.Fatalf("normalized %s = %+v", sc.Name, sc)
+				}
+			}
+		}
+	})
+}
