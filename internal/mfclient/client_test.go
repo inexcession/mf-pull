@@ -2061,3 +2061,89 @@ func TestCookieScopeAndDefaultPathAcrossReload(t *testing.T) {
 		}
 	})
 }
+
+func TestCookieMaxAgePrecedenceOverExpires(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
+	clk := clock.NewFixed(fixedNow)
+
+	makeClient := func(initial []state.StoredCookie, setCookiesByPath map[string][]string) *Client {
+		t.Helper()
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL: "https://app.example.test",
+			},
+			Clock:          clk,
+			InitialCookies: initial,
+			HTTPClient: &http.Client{
+				Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					hdr := make(http.Header)
+					hdr.Set("X-Seen-Cookie", req.Header.Get("Cookie"))
+					for _, sc := range setCookiesByPath[req.URL.Path] {
+						hdr.Add("Set-Cookie", sc)
+					}
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       ioNopCloser("ok"),
+						Header:     hdr,
+						Request:    req,
+					}, nil
+				}),
+			},
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		return c
+	}
+
+	t.Run("positive Max-Age overrides past Expires and survives reload", func(t *testing.T) {
+		c1 := makeClient(nil, map[string][]string{
+			"/accounts": {
+				"sid=live-max-age; Path=/; Max-Age=3600; Expires=Thu, 01 Jan 1970 00:00:00 GMT",
+			},
+		})
+
+		doTestRequest(t, c1, http.MethodGet, "https://app.example.test/accounts")
+		exported := c1.ExportCookies()
+		if len(exported) != 1 {
+			t.Fatalf("ExportCookies() len = %d, want 1 (%+v)", len(exported), exported)
+		}
+		wantExpires := fixedNow.Add(3600 * time.Second)
+		if exported[0].Name != "sid" || exported[0].Value != "live-max-age" || !exported[0].Expires.Equal(wantExpires) {
+			t.Fatalf("exported cookie = %+v, want sid=live-max-age Expires=%v", exported[0], wantExpires)
+		}
+
+		c2 := makeClient(exported, nil)
+		if got := doTestRequest(t, c2, http.MethodGet, "https://app.example.test/accounts"); got != "sid=live-max-age" {
+			t.Fatalf("reloaded request Cookie = %q, want %q", got, "sid=live-max-age")
+		}
+	})
+
+	t.Run("negative Max-Age deletes cookie even with future Expires", func(t *testing.T) {
+		futureExpires := fixedNow.Add(48 * time.Hour).UTC().Format(http.TimeFormat)
+		c := makeClient([]state.StoredCookie{
+			{
+				Name:     "sid",
+				Value:    "existing-val",
+				Path:     "/",
+				Domain:   "app.example.test",
+				HostOnly: true,
+				Expires:  fixedNow.Add(24 * time.Hour),
+			},
+		}, map[string][]string{
+			"/logout": {
+				"sid=ignored; Path=/; Max-Age=-1; Expires=" + futureExpires,
+			},
+		})
+
+		doTestRequest(t, c, http.MethodPost, "https://app.example.test/logout")
+		if exported := c.ExportCookies(); len(exported) != 0 {
+			t.Fatalf("ExportCookies() after Max-Age=-1 = %+v, want empty", exported)
+		}
+		if got := doTestRequest(t, c, http.MethodGet, "https://app.example.test/accounts"); got != "" {
+			t.Fatalf("Cookie after Max-Age=-1 = %q, want empty", got)
+		}
+	})
+}

@@ -647,14 +647,19 @@ func (j *trackedJar) SetCookies(u *url.URL, cookies []*http.Cookie) {
 			name:   c.Name,
 		}
 
-		expires := c.Expires
-		if expires.IsZero() && c.MaxAge > 0 {
-			expires = now.Add(time.Duration(c.MaxAge) * time.Second)
-		}
-
-		if c.MaxAge < 0 || (!expires.IsZero() && expires.Before(now)) {
+		var expires time.Time
+		switch {
+		case c.MaxAge < 0:
 			delete(j.cookies, key)
 			continue
+		case c.MaxAge > 0:
+			expires = now.Add(time.Duration(c.MaxAge) * time.Second)
+		default:
+			expires = c.Expires
+			if !expires.IsZero() && !expires.After(now) {
+				delete(j.cookies, key)
+				continue
+			}
 		}
 
 		j.cookies[key] = state.StoredCookie{
@@ -684,7 +689,7 @@ func (j *trackedJar) export() []state.StoredCookie {
 	now := j.clock.Now()
 	out := make([]state.StoredCookie, 0, len(j.cookies))
 	for _, sc := range j.cookies {
-		if !sc.Expires.IsZero() && sc.Expires.Before(now) {
+		if !sc.Expires.IsZero() && !sc.Expires.After(now) {
 			continue
 		}
 		out = append(out, sc)
