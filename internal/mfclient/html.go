@@ -1,8 +1,6 @@
 package mfclient
 
 import (
-	"net/url"
-	"path"
 	"strings"
 
 	"golang.org/x/net/html"
@@ -334,7 +332,7 @@ func isSignInPageSignals(s pageSignals) bool {
 	return false
 }
 
-func isStructuredAuthPage(body string, ep Endpoints, isAllowedOrigin func(*url.URL) bool) bool {
+func isStructuredAuthPage(body string, isRecognizedFormAction func(string) bool) bool {
 	doc := parseHTML(body)
 	if doc == nil {
 		return false
@@ -349,16 +347,19 @@ func isStructuredAuthPage(body string, ep Endpoints, isAllowedOrigin func(*url.U
 				return true
 			}
 		}
-		if n.Data == "form" && isStructuredAuthForm(n, ep, isAllowedOrigin) {
+		if n.Data == "form" && isStructuredAuthForm(n, isRecognizedFormAction) {
 			return true
 		}
 	}
 	return false
 }
 
-func isStructuredAuthForm(form *html.Node, ep Endpoints, isAllowedOrigin func(*url.URL) bool) bool {
+func isStructuredAuthForm(form *html.Node, isRecognizedFormAction func(string) bool) bool {
+	if isRecognizedFormAction == nil {
+		return false
+	}
 	action, _ := attrValue(form, "action")
-	if !isRecognizedAuthFormAction(action, ep, isAllowedOrigin) {
+	if !isRecognizedFormAction(action) {
 		return false
 	}
 	for n := range form.Descendants() {
@@ -372,43 +373,6 @@ func isStructuredAuthForm(form *html.Node, ep Endpoints, isAllowedOrigin func(*u
 		inputName, _ := attrValue(n, "name")
 		lowerName := strings.ToLower(inputName)
 		if strings.Contains(lowerName, "mfid_user") || isOTPFieldName(lowerName) {
-			return true
-		}
-	}
-	return false
-}
-
-func isRecognizedAuthFormAction(action string, ep Endpoints, isAllowedOrigin func(*url.URL) bool) bool {
-	trimmed := strings.TrimSpace(action)
-	if trimmed == "" {
-		return false
-	}
-	u, err := url.Parse(trimmed)
-	if err != nil {
-		return false
-	}
-	if u.Scheme != "" || u.Host != "" {
-		if isAllowedOrigin == nil || !isAllowedOrigin(u) {
-			return false
-		}
-	}
-	cleanedPath := strings.ToLower(strings.TrimRight(path.Clean("/"+strings.TrimSpace(u.Path)), "/"))
-	if cleanedPath == "" {
-		return false
-	}
-	candidates := []string{
-		ep.SignInPath,
-		ep.PasswordSubmitPath,
-		ep.TOTPSubmitPath,
-		"/sign_in",
-		"/oauth/authorize",
-		"/totp",
-		"/two_factor",
-		"/two-factor",
-	}
-	for _, candidate := range candidates {
-		route := strings.ToLower(strings.TrimRight(path.Clean("/"+strings.TrimSpace(candidate)), "/"))
-		if route != "" && (cleanedPath == route || strings.HasPrefix(cleanedPath, route+"/")) {
 			return true
 		}
 	}

@@ -754,6 +754,56 @@ func TestRequestBulkRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("200 HTML relative form action sign_in/password from /accounts/refresh_all", func(t *testing.T) {
+		var postCount atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+				postCount.Add(1)
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body><form action="sign_in/password" method="post"><input type="password" name="password"></form></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+	})
+
+	t.Run("200 HTML genuine sign-in form with /proxy base URL", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodPost || r.URL.Path != "/proxy/accounts/refresh_all" {
+				http.NotFound(w, r)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body><form action="/proxy/sign_in/password" method="post"><input type="password" name="password"></form></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL + "/proxy"}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+	})
+
 	t.Run("200 HTML genuine sign-in form without data-mf-page", func(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -881,6 +931,75 @@ func TestRequestBulkRefresh(t *testing.T) {
 		_, err = c.RequestBulkRefresh(t.Context())
 		if !errors.Is(err, ErrSessionExpired) {
 			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+		if signInCalls.Load() != 0 {
+			t.Fatalf("redirect target calls = %d, want 0", signInCalls.Load())
+		}
+	})
+
+	t.Run("302 expired session with /proxy base URL", func(t *testing.T) {
+		var postCount atomic.Int32
+		var signInCalls atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/proxy/accounts/refresh_all":
+				if r.Method == http.MethodPost {
+					postCount.Add(1)
+				}
+				http.Redirect(w, r, "/proxy/sign_in", http.StatusFound)
+			default:
+				signInCalls.Add(1)
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL + "/proxy"}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrSessionExpired)
+		}
+		if postCount.Load() != 1 {
+			t.Fatalf("POST count = %d, want 1", postCount.Load())
+		}
+		if signInCalls.Load() != 0 {
+			t.Fatalf("redirect target calls = %d, want 0", signInCalls.Load())
+		}
+	})
+
+	t.Run("302 unprefixed /sign_in on /proxy base URL", func(t *testing.T) {
+		var postCount atomic.Int32
+		var signInCalls atomic.Int32
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/proxy/accounts/refresh_all":
+				if r.Method == http.MethodPost {
+					postCount.Add(1)
+				}
+				http.Redirect(w, r, "/sign_in", http.StatusFound)
+			default:
+				signInCalls.Add(1)
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL + "/proxy"}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		_, err = c.RequestBulkRefresh(t.Context())
+		if !errors.Is(err, ErrUnacknowledgedRefresh) {
+			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+		}
+		if errors.Is(err, ErrSessionExpired) {
+			t.Fatalf("RequestBulkRefresh() error = %v, should not be ErrSessionExpired", err)
 		}
 		if postCount.Load() != 1 {
 			t.Fatalf("POST count = %d, want 1", postCount.Load())

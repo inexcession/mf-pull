@@ -187,6 +187,9 @@ func (c *Client) isSignInRedirect(u *url.URL) bool {
 	if u == nil {
 		return false
 	}
+	if c.isConfirmedSignInRedirect(u) {
+		return true
+	}
 	if !sameOrigin(c.idURL, c.baseURL) && sameOrigin(u, c.idURL) {
 		return true
 	}
@@ -199,27 +202,84 @@ func (c *Client) isSignInRedirect(u *url.URL) bool {
 	return strings.Contains(lowerPath, "/sign_in") || strings.Contains(lowerPath, "/login")
 }
 
-func (c *Client) isAuthPath(rawPath string) bool {
+func normalizedURLPath(rawPath string) string {
 	cleaned := strings.ToLower(path.Clean("/" + strings.TrimSpace(rawPath)))
-	trimmed := strings.TrimRight(cleaned, "/")
-	if trimmed == "" {
+	return strings.TrimRight(cleaned, "/")
+}
+
+func matchesEndpointRoute(target, expected *url.URL) bool {
+	if !sameOrigin(target, expected) {
 		return false
 	}
-
-	signInPath := strings.ToLower(strings.TrimRight(path.Clean("/"+strings.TrimSpace(c.endpoints.SignInPath)), "/"))
-	if signInPath != "" && (trimmed == signInPath || strings.HasPrefix(trimmed, signInPath+"/")) {
-		return true
+	expectedPath := normalizedURLPath(expected.Path)
+	if expectedPath == "" {
+		return false
 	}
+	targetPath := normalizedURLPath(target.Path)
+	return targetPath == expectedPath || strings.HasPrefix(targetPath, expectedPath+"/")
+}
 
-	if trimmed == "/oauth/authorize" || strings.HasPrefix(trimmed, "/oauth/authorize/") {
-		return true
+func (c *Client) confirmedSignInRedirectTargets() []*url.URL {
+	return []*url.URL{
+		resolveEndpointURL(c.idURL, c.endpoints.SignInPath),
+		resolveEndpointURL(c.baseURL, c.endpoints.SignInPath),
+		resolveEndpointURL(c.idURL, "/oauth/authorize"),
+		resolveEndpointURL(c.baseURL, "/oauth/authorize"),
 	}
+}
 
-	return false
+func (c *Client) confirmedAuthFormTargets() []*url.URL {
+	paths := []string{
+		c.endpoints.SignInPath,
+		c.endpoints.PasswordSubmitPath,
+		c.endpoints.TOTPSubmitPath,
+		"/oauth/authorize",
+		"/totp",
+		"/two_factor",
+		"/two-factor",
+	}
+	targets := make([]*url.URL, 0, len(paths)*2)
+	for _, p := range paths {
+		targets = append(targets, resolveEndpointURL(c.idURL, p), resolveEndpointURL(c.baseURL, p))
+	}
+	return targets
 }
 
 func (c *Client) isConfirmedSignInRedirect(u *url.URL) bool {
-	return u != nil && c.isAllowedOrigin(u) && c.isAuthPath(u.Path)
+	if u == nil || !c.isAllowedOrigin(u) {
+		return false
+	}
+	for _, candidate := range c.confirmedSignInRedirectTargets() {
+		if matchesEndpointRoute(u, candidate) {
+			return true
+		}
+	}
+	return false
+}
+
+func (c *Client) isConfirmedAuthFormAction(responseURL *url.URL, rawAction string) bool {
+	trimmed := strings.TrimSpace(rawAction)
+	if trimmed == "" {
+		return false
+	}
+	ref, err := url.Parse(trimmed)
+	if err != nil {
+		return false
+	}
+	base := responseURL
+	if base == nil {
+		base = resolveEndpointURL(c.baseURL, c.endpoints.RefreshPath)
+	}
+	resolved := base.ResolveReference(ref)
+	if !c.isAllowedOrigin(resolved) {
+		return false
+	}
+	for _, candidate := range c.confirmedAuthFormTargets() {
+		if matchesEndpointRoute(resolved, candidate) {
+			return true
+		}
+	}
+	return false
 }
 
 type httpResult struct {
@@ -361,10 +421,10 @@ func parseEndpointBaseURL(name, raw string) (*url.URL, error) {
 	return u, nil
 }
 
-func joinEndpointURL(base *url.URL, endpointPath string) string {
+func resolveEndpointURL(base *url.URL, endpointPath string) *url.URL {
 	ref, err := url.Parse(endpointPath)
 	if err == nil && ref.IsAbs() {
-		return ref.String()
+		return ref
 	}
 	joined := *base
 	basePath := strings.TrimRight(base.Path, "/")
@@ -372,10 +432,14 @@ func joinEndpointURL(base *url.URL, endpointPath string) string {
 		joined.Path = basePath + "/" + strings.TrimLeft(ref.Path, "/")
 		joined.RawQuery = ref.RawQuery
 		joined.Fragment = ref.Fragment
-		return joined.String()
+		return &joined
 	}
 	joined.Path = basePath + "/" + strings.TrimLeft(endpointPath, "/")
-	return joined.String()
+	return &joined
+}
+
+func joinEndpointURL(base *url.URL, endpointPath string) string {
+	return resolveEndpointURL(base, endpointPath).String()
 }
 
 func resolveActionURL(base, fallbackBase *url.URL, action, fallbackPath string) (string, error) {

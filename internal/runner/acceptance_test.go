@@ -146,6 +146,7 @@ const (
 	refreshQueued200WithLoginMessage
 	refreshHTMLNoticeBankLogin200
 	refreshChallenge202
+	refreshRelativeSignInForm200
 )
 
 type fakeMFServer struct {
@@ -156,6 +157,7 @@ type fakeMFServer struct {
 	expectedEmail           string
 	expectedPassword        string
 	totpSeed                string
+	basePath                string
 	nowFn                   func() time.Time
 	validSessions           map[string]bool
 	nextSignInCookie        string
@@ -257,25 +259,36 @@ func (f *fakeMFServer) SetRefreshBehavior(b refreshBehavior) {
 
 func (f *fakeMFServer) handle(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
+	basePath := strings.TrimRight(f.basePath, "/")
+	routePath := r.URL.Path
+	prefixMatched := basePath == "" || strings.HasPrefix(r.URL.Path, basePath+"/")
+	if basePath != "" && prefixMatched {
+		routePath = strings.TrimPrefix(r.URL.Path, basePath)
+	}
 	f.totalRequests++
 	if r.Method == http.MethodPost {
 		f.postCalls++
-		if strings.HasPrefix(r.URL.Path, "/accounts") {
+		if prefixMatched && strings.HasPrefix(routePath, "/accounts") {
 			f.refreshPostPaths = append(f.refreshPostPaths, r.URL.Path)
 		}
 	}
 	f.mu.Unlock()
 
+	if !prefixMatched {
+		http.NotFound(w, r)
+		return
+	}
+
 	switch {
-	case r.Method == http.MethodGet && r.URL.Path == "/accounts":
+	case r.Method == http.MethodGet && routePath == "/accounts":
 		f.handleVerify(w, r)
-	case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+	case r.Method == http.MethodGet && routePath == "/sign_in":
 		f.handleSignInPage(w)
-	case r.Method == http.MethodPost && r.URL.Path == "/sign_in/password":
+	case r.Method == http.MethodPost && routePath == "/sign_in/password":
 		f.handlePasswordSubmit(w, r)
-	case r.Method == http.MethodPost && r.URL.Path == "/sign_in/totp":
+	case r.Method == http.MethodPost && routePath == "/sign_in/totp":
 		f.handleTOTPSubmit(w, r)
-	case r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all":
+	case r.Method == http.MethodPost && routePath == "/accounts/refresh_all":
 		f.handleRefresh(w, r)
 	default:
 		http.NotFound(w, r)
@@ -296,6 +309,7 @@ func (f *fakeMFServer) handleVerify(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.verifyCalls++
 	behavior := f.verifyBehavior
+	basePath := strings.TrimRight(f.basePath, "/")
 	f.mu.Unlock()
 
 	if cookieVal, ok := f.hasValidCookie(r); ok {
@@ -312,7 +326,7 @@ func (f *fakeMFServer) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta name="csrf-token" content="%s"></head><body data-mf-authenticated="true"><div id="accounts_summary">Summary</div><a href="/accounts/refresh_all">Refresh</a></body></html>`, csrf)
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta name="csrf-token" content="%s"></head><body data-mf-authenticated="true"><div id="accounts_summary">Summary</div><a href="%s/accounts/refresh_all">Refresh</a></body></html>`, csrf, basePath)
 		return
 	}
 
@@ -326,7 +340,7 @@ func (f *fakeMFServer) handleVerify(w http.ResponseWriter, r *http.Request) {
 	case verifyRedirectSignIn:
 		fallthrough
 	default:
-		http.Redirect(w, r, "/sign_in", http.StatusFound)
+		http.Redirect(w, r, basePath+"/sign_in", http.StatusFound)
 	}
 }
 
@@ -351,11 +365,12 @@ func (f *fakeMFServer) writeSignInHTML(w http.ResponseWriter, status int) {
 	f.seq++
 	csrf := fmt.Sprintf("csrf-signin-%d", f.seq)
 	f.signInCSRF = csrf
+	basePath := strings.TrimRight(f.basePath, "/")
 	f.mu.Unlock()
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><title>Sign In</title><meta name="csrf-token" content="%s"></head><body data-mf-page="sign_in"><form action="/sign_in/password" method="post"><input type="hidden" name="authenticity_token" value="%s"><input type="email" name="mfid_user[email]"><input type="password" name="mfid_user[password]"></form></body></html>`, csrf, csrf)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><title>Sign In</title><meta name="csrf-token" content="%s"></head><body data-mf-page="sign_in"><form action="%s/sign_in/password" method="post"><input type="hidden" name="authenticity_token" value="%s"><input type="email" name="mfid_user[email]"><input type="password" name="mfid_user[password]"></form></body></html>`, csrf, basePath, csrf)
 }
 
 func (f *fakeMFServer) handlePasswordSubmit(w http.ResponseWriter, r *http.Request) {
@@ -402,11 +417,12 @@ func (f *fakeMFServer) handlePasswordSubmit(w http.ResponseWriter, r *http.Reque
 	f.seq++
 	totpCSRF := fmt.Sprintf("csrf-totp-%d", f.seq)
 	f.totpCSRF = totpCSRF
+	basePath := strings.TrimRight(f.basePath, "/")
 	f.mu.Unlock()
 
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(http.StatusOK)
-	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta name="csrf-token" content="%s"></head><body data-mf-page="totp"><form action="/sign_in/totp" method="post"><input type="hidden" name="authenticity_token" value="%s"><input type="text" name="otp_attempt"></form></body></html>`, totpCSRF, totpCSRF)
+	_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta name="csrf-token" content="%s"></head><body data-mf-page="totp"><form action="%s/sign_in/totp" method="post"><input type="hidden" name="authenticity_token" value="%s"><input type="text" name="otp_attempt"></form></body></html>`, totpCSRF, basePath, totpCSRF)
 }
 
 func (f *fakeMFServer) handleTOTPSubmit(w http.ResponseWriter, r *http.Request) {
@@ -478,7 +494,10 @@ func (f *fakeMFServer) handleTOTPSubmit(w http.ResponseWriter, r *http.Request) 
 func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	cookieVal, valid := f.hasValidCookie(r)
 	if !valid {
-		http.Redirect(w, r, "/sign_in", http.StatusFound)
+		f.mu.Lock()
+		basePath := strings.TrimRight(f.basePath, "/")
+		f.mu.Unlock()
+		http.Redirect(w, r, basePath+"/sign_in", http.StatusFound)
 		return
 	}
 
@@ -592,6 +611,12 @@ func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 		_, _ = io.WriteString(w, `<html><body data-mf-challenge="true">Please verify you are human (captcha)</body></html>`)
 		return
 
+	case refreshRelativeSignInForm200:
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, `<html><body><form action="sign_in/password" method="post"><input type="password" name="password"></form></body></html>`)
+		return
+
 	case refreshRedirect307:
 		if redirectTarget == "" {
 			redirectTarget = "/accounts/refresh_all_v2"
@@ -620,6 +645,7 @@ type acceptanceHarness struct {
 	store      *state.Store
 	clk        *clock.FixedClock
 	srv        *fakeMFServer
+	basePath   string
 	idBaseURL  string
 	httpClient *http.Client
 	creds      *countingSecrets
@@ -690,7 +716,8 @@ func (h *acceptanceHarness) newRunner(t *testing.T, store *state.Store) *Runner 
 	if err != nil {
 		t.Fatalf("Cookies().Load: %v", err)
 	}
-	idBase := h.srv.URL()
+	baseURL := h.srv.URL() + strings.TrimRight(h.basePath, "/")
+	idBase := baseURL
 	if h.idBaseURL != "" {
 		idBase = h.idBaseURL
 	}
@@ -700,7 +727,7 @@ func (h *acceptanceHarness) newRunner(t *testing.T, store *state.Store) *Runner 
 	}
 	client, err := mfclient.New(mfclient.Config{
 		Endpoints: mfclient.Endpoints{
-			BaseURL:   h.srv.URL(),
+			BaseURL:   baseURL,
 			IDBaseURL: idBase,
 		},
 		HTTPClient:     httpClient,
@@ -1848,5 +1875,140 @@ func TestAcceptance_Challenge202NeverRecordsAcknowledgement(t *testing.T) {
 	alerts := h.alerts.Alerts()
 	if len(alerts) != 1 || alerts[0].Key != "auth_interactive_challenge" {
 		t.Fatalf("alerts = %+v, want single auth_interactive_challenge alert", alerts)
+	}
+}
+
+func TestAcceptance_ProxyBaseURLSignInRedirectTriggersSingleReauthRetry(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := newAcceptanceHarness(t, start)
+	h.basePath = "/proxy"
+	const initialCookie = "saved-cookie-proxy-expires-after-verify"
+	h.srv.mu.Lock()
+	h.srv.basePath = "/proxy"
+	h.srv.onVerifySuccess = func(cookieVal string) {
+		if cookieVal == initialCookie {
+			h.srv.ClearSessions()
+		}
+	}
+	h.srv.mu.Unlock()
+	h.srv.SetValidSession(initialCookie)
+	seedCookie(t, h, initialCookie)
+
+	r1 := h.newRunner(t, nil)
+	res1, err1 := r1.Run(t.Context())
+	if err1 != nil {
+		t.Fatalf("1st Run error = %v, want nil", err1)
+	}
+	if res1.Outcome != OutcomeAcknowledged || !res1.Reauthenticated {
+		t.Fatalf("1st Run result = %+v, want OutcomeAcknowledged with Reauthenticated=true", res1)
+	}
+
+	h.srv.mu.Lock()
+	verifies := h.srv.verifyCalls
+	signInGets := h.srv.signInGetCalls
+	pwPosts := h.srv.passwordPostCalls
+	totpPosts := h.srv.totpPostCalls
+	refreshes := h.srv.refreshCalls
+	postsAfterR1 := h.srv.postCalls
+	pathsAfterR1 := append([]string(nil), h.srv.refreshPostPaths...)
+	h.srv.mu.Unlock()
+
+	if verifies != 2 {
+		t.Fatalf("verifyCalls = %d, want 2", verifies)
+	}
+	if signInGets != 1 || pwPosts != 1 || totpPosts != 1 {
+		t.Fatalf("sign-in calls = (get=%d pw=%d totp=%d), want (1, 1, 1)", signInGets, pwPosts, totpPosts)
+	}
+	if refreshes != 1 {
+		t.Fatalf("successful refreshCalls = %d, want 1", refreshes)
+	}
+	if len(pathsAfterR1) != 2 || pathsAfterR1[0] != "/proxy/accounts/refresh_all" || pathsAfterR1[1] != "/proxy/accounts/refresh_all" {
+		t.Fatalf("refreshPostPaths = %v, want two POSTs to /proxy/accounts/refresh_all", pathsAfterR1)
+	}
+
+	// Same-day rerun skips with no additional POSTs.
+	h.clk.Advance(time.Hour)
+	r2 := h.newRunner(t, nil)
+	res2, err2 := r2.Run(t.Context())
+	if err2 != nil {
+		t.Fatalf("2nd Run error = %v, want nil", err2)
+	}
+	if res2.Outcome != OutcomeSkippedAlreadyAcknowledged {
+		t.Fatalf("2nd Run Outcome = %q, want %q", res2.Outcome, OutcomeSkippedAlreadyAcknowledged)
+	}
+
+	h.srv.mu.Lock()
+	postsAfterR2 := h.srv.postCalls
+	h.srv.mu.Unlock()
+	if postsAfterR2 != postsAfterR1 {
+		t.Fatalf("postCalls after 2nd Run = %d, want %d", postsAfterR2, postsAfterR1)
+	}
+}
+
+func TestAcceptance_RelativeSignInFormActionFromRefreshBlocksSameDayRerun(t *testing.T) {
+	t.Parallel()
+
+	start := time.Date(2026, 12, 8, 12, 0, 0, 0, time.UTC)
+	h := newAcceptanceHarness(t, start)
+	const initialCookie = "saved-cookie-relative-form-action"
+	h.srv.SetValidSession(initialCookie)
+	h.srv.SetRefreshBehavior(refreshRelativeSignInForm200)
+	seedCookie(t, h, initialCookie)
+
+	r1 := h.newRunner(t, nil)
+	res1, err1 := r1.Run(t.Context())
+	if !errors.Is(err1, ErrOutcomeUnknown) {
+		t.Fatalf("1st Run error = %v, want %v", err1, ErrOutcomeUnknown)
+	}
+	if !errors.Is(err1, mfclient.ErrUnacknowledgedRefresh) {
+		t.Fatalf("1st Run error = %v, want wrapped %v", err1, mfclient.ErrUnacknowledgedRefresh)
+	}
+	if res1.Outcome != OutcomeBlockedUnknown {
+		t.Fatalf("1st Run Outcome = %q, want %q", res1.Outcome, OutcomeBlockedUnknown)
+	}
+
+	h.srv.mu.Lock()
+	postsAfterR1 := h.srv.postCalls
+	signInGets := h.srv.signInGetCalls
+	pwPosts := h.srv.passwordPostCalls
+	totpPosts := h.srv.totpPostCalls
+	h.srv.mu.Unlock()
+
+	if postsAfterR1 != 1 {
+		t.Fatalf("postCalls after 1st Run = %d, want 1", postsAfterR1)
+	}
+	if signInGets != 0 || pwPosts != 0 || totpPosts != 0 {
+		t.Fatalf("unexpected reauthentication requests: get=%d pw=%d totp=%d", signInGets, pwPosts, totpPosts)
+	}
+
+	rec, loadErr := h.store.LoadRefreshRecord()
+	if loadErr != nil {
+		t.Fatalf("LoadRefreshRecord: %v", loadErr)
+	}
+	if rec == nil || rec.Status != state.StatusOutcomeUnknown {
+		t.Fatalf("persisted record = %+v, want StatusOutcomeUnknown", rec)
+	}
+	if rec.LastErrorCategory != "unacknowledged_refresh" {
+		t.Fatalf("LastErrorCategory = %q, want %q", rec.LastErrorCategory, "unacknowledged_refresh")
+	}
+
+	// Same-day rerun stays blocked and sends 0 additional POSTs.
+	h.clk.Advance(time.Hour)
+	r2 := h.newRunner(t, nil)
+	res2, err2 := r2.Run(t.Context())
+	if !errors.Is(err2, ErrOutcomeUnknown) {
+		t.Fatalf("2nd Run error = %v, want %v", err2, ErrOutcomeUnknown)
+	}
+	if res2.Outcome != OutcomeBlockedUnknown {
+		t.Fatalf("2nd Run Outcome = %q, want %q", res2.Outcome, OutcomeBlockedUnknown)
+	}
+
+	h.srv.mu.Lock()
+	postsAfterR2 := h.srv.postCalls
+	h.srv.mu.Unlock()
+	if postsAfterR2 != 1 {
+		t.Fatalf("postCalls after 2nd Run = %d, want 1", postsAfterR2)
 	}
 }

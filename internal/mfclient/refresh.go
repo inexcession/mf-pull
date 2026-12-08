@@ -56,7 +56,9 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 	}
 
 	if res.statusCode < http.StatusInternalServerError &&
-		isStructuredAuthPage(res.body, c.endpoints, c.isAllowedOrigin) {
+		isStructuredAuthPage(res.body, func(action string) bool {
+			return c.isConfirmedAuthFormAction(res.finalURL, action)
+		}) {
 		return RefreshAck{}, ErrSessionExpired
 	}
 
