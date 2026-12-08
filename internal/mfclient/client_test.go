@@ -1091,6 +1091,73 @@ func TestRequestBulkRefresh(t *testing.T) {
 		}
 	})
 
+	t.Run("202 Accepted with whitespace-only body", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusAccepted)
+			_, _ = w.Write([]byte("  \n\t "))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		ack, err := c.RequestBulkRefresh(t.Context())
+		if err != nil {
+			t.Fatalf("RequestBulkRefresh() error = %v", err)
+		}
+		if ack.Status != "accepted" {
+			t.Fatalf("ack.Status = %q, want accepted", ack.Status)
+		}
+	})
+
+	t.Run("202 Accepted with malformed or non-acknowledging body rejected", func(t *testing.T) {
+		cases := []struct {
+			name string
+			body string
+		}{
+			{
+				name: "accepted=false with mistyped numeric status",
+				body: `{"accepted":false,"status":42}`,
+			},
+			{
+				name: "accepted=true with mistyped numeric status",
+				body: `{"accepted":true,"status":42}`,
+			},
+			{
+				name: "malformed json",
+				body: `{malformed`,
+			},
+			{
+				name: "non-acknowledging json object",
+				body: `{"message":"try later"}`,
+			},
+			{
+				name: "non-empty plain HTML",
+				body: `<html><body>Busy</body></html>`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.WriteHeader(http.StatusAccepted)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+				if err != nil {
+					t.Fatalf("New() error = %v", err)
+				}
+				_, err = c.RequestBulkRefresh(t.Context())
+				if !errors.Is(err, ErrUnacknowledgedRefresh) {
+					t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+				}
+			})
+		}
+	})
+
 	t.Run("202 Accepted with JSON body", func(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			w.WriteHeader(http.StatusAccepted)

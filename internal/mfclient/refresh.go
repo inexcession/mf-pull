@@ -75,11 +75,11 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 		return RefreshAck{}, ErrSessionExpired
 	}
 
-	if res.statusCode == http.StatusAccepted {
+	if res.statusCode == http.StatusAccepted && strings.TrimSpace(res.body) == "" {
 		return RefreshAck{Status: "accepted"}, nil
 	}
 
-	if res.statusCode == http.StatusOK {
+	if res.statusCode == http.StatusOK || res.statusCode == http.StatusAccepted {
 		return RefreshAck{}, ErrUnacknowledgedRefresh
 	}
 
@@ -96,7 +96,7 @@ func classifyJSONRefreshBody(body string) (RefreshAck, refreshBodyVerdict) {
 
 	var parsed refreshResponse
 	if err := json.Unmarshal([]byte(trimmed), &parsed); err != nil {
-		return RefreshAck{}, refreshBodyUnknown
+		return RefreshAck{}, refreshBodyRejected
 	}
 
 	status := strings.TrimSpace(parsed.Status)
