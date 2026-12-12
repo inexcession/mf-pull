@@ -267,10 +267,10 @@ func loadEnvConfig(ctx context.Context, envFile string, logger *slog.Logger, scr
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("env file %q is not a regular file", path)
 	}
-	if perm := info.Mode().Perm(); (perm & 0o077) != 0 {
-		logger.WarnContext(ctx, "env file has group or world permissions; recommend chmod 600",
+	if !isEnvFileModeSecure(info.Mode()) {
+		logger.WarnContext(ctx, "env file permissions are broader than 0600; recommend chmod 600",
 			slog.String("path", path),
-			slog.String("mode", fmt.Sprintf("%04o", perm)),
+			slog.String("mode", formatEnvFileMode(info.Mode())),
 		)
 	}
 	if info.Size() > maxEnvBytes {
@@ -305,6 +305,25 @@ func loadEnvConfig(ctx context.Context, envFile string, logger *slog.Logger, scr
 		}
 	}
 	return nil
+}
+
+func isEnvFileModeSecure(mode os.FileMode) bool {
+	return (mode.Perm()&^0o600) == 0 &&
+		(mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky)) == 0
+}
+
+func formatEnvFileMode(mode os.FileMode) string {
+	unixMode := uint32(mode.Perm())
+	if (mode & os.ModeSetuid) != 0 {
+		unixMode |= 0o4000
+	}
+	if (mode & os.ModeSetgid) != 0 {
+		unixMode |= 0o2000
+	}
+	if (mode & os.ModeSticky) != 0 {
+		unixMode |= 0o1000
+	}
+	return fmt.Sprintf("%04o", unixMode)
 }
 
 func runRefresh(ctx context.Context, cfg cliConfig, opts runOptions, logger *slog.Logger, scrubber *redact.Scrubber) int {

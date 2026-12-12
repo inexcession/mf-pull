@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -104,8 +105,21 @@ func liveRefreshEnabled() bool {
 
 func loadLiveDotenv(t *testing.T, paths ...string) {
 	t.Helper()
+	loadLiveDotenvWithWarn(t, t.Logf, paths...)
+}
+
+func loadLiveDotenvWithWarn(t *testing.T, warn func(format string, args ...any), paths ...string) {
+	t.Helper()
 
 	for _, path := range paths {
+		info, statErr := os.Stat(path)
+		if statErr != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		if !isLiveEnvModeSecure(info.Mode()) && warn != nil {
+			warn("WARNING: env file %q has permissions %s (broader than 0600); recommend chmod 600", path, formatLiveEnvMode(info.Mode()))
+		}
+
 		values, err := godotenv.Read(path)
 		if err != nil {
 			continue
@@ -127,6 +141,25 @@ func loadLiveDotenv(t *testing.T, paths ...string) {
 			t.Setenv(k, v)
 		}
 	}
+}
+
+func isLiveEnvModeSecure(mode os.FileMode) bool {
+	return (mode.Perm()&^0o600) == 0 &&
+		(mode&(os.ModeSetuid|os.ModeSetgid|os.ModeSticky)) == 0
+}
+
+func formatLiveEnvMode(mode os.FileMode) string {
+	unixMode := uint32(mode.Perm())
+	if (mode & os.ModeSetuid) != 0 {
+		unixMode |= 0o4000
+	}
+	if (mode & os.ModeSetgid) != 0 {
+		unixMode |= 0o2000
+	}
+	if (mode & os.ModeSticky) != 0 {
+		unixMode |= 0o1000
+	}
+	return fmt.Sprintf("%04o", unixMode)
 }
 
 func TestLiveSignInFeasibility(t *testing.T) {
@@ -348,6 +381,66 @@ func TestLiveOptInGateOffline(t *testing.T) {
 		}
 		if got := os.Getenv("MF_SECRETS_DIR"); got != absSecrets {
 			subT.Fatalf("MF_SECRETS_DIR = %q, want %q", got, absSecrets)
+		}
+	})
+
+	t.Run("dotenv permissions 0600 or stricter emit no warning", func(subT *testing.T) {
+		for _, mode := range []os.FileMode{0o600, 0o400} {
+			subT.Run(fmt.Sprintf("%04o", mode), func(caseT *testing.T) {
+				unsetLiveTestEnv(caseT, "MF_EMAIL")
+				dir := caseT.TempDir()
+				envPath := filepath.Join(dir, ".env")
+				if writeErr := os.WriteFile(envPath, []byte("MF_EMAIL=secure@example.com\n"), 0o600); writeErr != nil {
+					caseT.Fatalf("write .env: %v", writeErr)
+				}
+				if chmodErr := os.Chmod(envPath, mode); chmodErr != nil {
+					caseT.Fatalf("chmod .env: %v", chmodErr)
+				}
+
+				var warnings []string
+				loadLiveDotenvWithWarn(caseT, func(format string, args ...any) {
+					warnings = append(warnings, fmt.Sprintf(format, args...))
+				}, envPath)
+
+				if len(warnings) != 0 {
+					caseT.Fatalf("unexpected warnings for mode %04o: %v", mode, warnings)
+				}
+				if got := os.Getenv("MF_EMAIL"); got != "secure@example.com" {
+					caseT.Fatalf("MF_EMAIL = %q, want %q", got, "secure@example.com")
+				}
+			})
+		}
+	})
+
+	t.Run("dotenv permissions broader than 0600 warn but still load", func(subT *testing.T) {
+		for _, mode := range []os.FileMode{0o644, 0o700} {
+			subT.Run(fmt.Sprintf("%04o", mode), func(caseT *testing.T) {
+				unsetLiveTestEnv(caseT, "MF_EMAIL")
+				dir := caseT.TempDir()
+				envPath := filepath.Join(dir, ".env")
+				if writeErr := os.WriteFile(envPath, []byte("MF_EMAIL=warn@example.com\n"), 0o600); writeErr != nil {
+					caseT.Fatalf("write .env: %v", writeErr)
+				}
+				if chmodErr := os.Chmod(envPath, mode); chmodErr != nil {
+					caseT.Fatalf("chmod .env: %v", chmodErr)
+				}
+
+				var warnings []string
+				loadLiveDotenvWithWarn(caseT, func(format string, args ...any) {
+					warnings = append(warnings, fmt.Sprintf(format, args...))
+				}, envPath)
+
+				if len(warnings) != 1 {
+					caseT.Fatalf("warning count = %d, want 1; warnings=%v", len(warnings), warnings)
+				}
+				wantMode := fmt.Sprintf("%04o", mode)
+				if !strings.Contains(warnings[0], "recommend chmod 600") || !strings.Contains(warnings[0], wantMode) {
+					caseT.Fatalf("warning = %q, want chmod 600 recommendation and mode %s", warnings[0], wantMode)
+				}
+				if got := os.Getenv("MF_EMAIL"); got != "warn@example.com" {
+					caseT.Fatalf("MF_EMAIL = %q, want %q", got, "warn@example.com")
+				}
+			})
 		}
 	})
 }

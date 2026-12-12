@@ -1444,6 +1444,95 @@ func TestEnvFileLoading(t *testing.T) {
 			t.Errorf("expected directory error in stderr, got: %s", stderr.String())
 		}
 	})
+
+	t.Run("default .env with 0400 mode executes without permission warning", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		envPath := filepath.Join(workDir, ".env")
+		if writeErr := os.WriteFile(envPath, []byte("MF_EMAIL=readonly@example.com\n"), 0o600); writeErr != nil {
+			t.Fatalf("write .env: %v", writeErr)
+		}
+		if chmodErr := os.Chmod(envPath, 0o400); chmodErr != nil {
+			t.Fatalf("chmod .env: %v", chmodErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run(
+			t.Context(),
+			[]string{"status", "-state-dir", t.TempDir()},
+			&stdout,
+			&stderr,
+		)
+		if code != exitSuccess {
+			t.Fatalf("status with 0400 .env exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+		if strings.Contains(stderr.String(), "recommend chmod 600") {
+			t.Errorf("unexpected permission warning for 0400 .env: %s", stderr.String())
+		}
+	})
+
+	t.Run("default .env with 0700 mode warns on owner execute bit but still executes", func(t *testing.T) {
+		unsetEnvForTest(t, envKeys...)
+		workDir := t.TempDir()
+		t.Chdir(workDir)
+
+		envPath := filepath.Join(workDir, ".env")
+		if writeErr := os.WriteFile(envPath, []byte("MF_EMAIL=exec@example.com\n"), 0o600); writeErr != nil {
+			t.Fatalf("write .env: %v", writeErr)
+		}
+		if chmodErr := os.Chmod(envPath, 0o700); chmodErr != nil {
+			t.Fatalf("chmod .env: %v", chmodErr)
+		}
+
+		var stdout, stderr bytes.Buffer
+		code := run(
+			t.Context(),
+			[]string{"status", "-state-dir", t.TempDir()},
+			&stdout,
+			&stderr,
+		)
+		if code != exitSuccess {
+			t.Fatalf("status with 0700 .env exit code = %d, want %d; stderr=%s", code, exitSuccess, stderr.String())
+		}
+		if !strings.Contains(stderr.String(), "recommend chmod 600") || !strings.Contains(stderr.String(), "0700") {
+			t.Errorf("expected chmod 600 warning with mode 0700 for 0700 .env; stderr=%s", stderr.String())
+		}
+	})
+}
+
+func TestIsEnvFileModeSecure(t *testing.T) {
+	tests := []struct {
+		name     string
+		mode     os.FileMode
+		wantOK   bool
+		wantMode string
+	}{
+		{name: "0600", mode: 0o600, wantOK: true, wantMode: "0600"},
+		{name: "0400", mode: 0o400, wantOK: true, wantMode: "0400"},
+		{name: "0200", mode: 0o200, wantOK: true, wantMode: "0200"},
+		{name: "0000", mode: 0o000, wantOK: true, wantMode: "0000"},
+		{name: "0644", mode: 0o644, wantOK: false, wantMode: "0644"},
+		{name: "0640", mode: 0o640, wantOK: false, wantMode: "0640"},
+		{name: "0604", mode: 0o604, wantOK: false, wantMode: "0604"},
+		{name: "0700", mode: 0o700, wantOK: false, wantMode: "0700"},
+		{name: "0755", mode: 0o755, wantOK: false, wantMode: "0755"},
+		{name: "setuid", mode: 0o600 | os.ModeSetuid, wantOK: false, wantMode: "4600"},
+		{name: "setgid", mode: 0o600 | os.ModeSetgid, wantOK: false, wantMode: "2600"},
+		{name: "sticky", mode: 0o600 | os.ModeSticky, wantOK: false, wantMode: "1600"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isEnvFileModeSecure(tc.mode); got != tc.wantOK {
+				t.Errorf("isEnvFileModeSecure(%v) = %t, want %t", tc.mode, got, tc.wantOK)
+			}
+			if gotMode := formatEnvFileMode(tc.mode); gotMode != tc.wantMode {
+				t.Errorf("formatEnvFileMode(%v) = %q, want %q", tc.mode, gotMode, tc.wantMode)
+			}
+		})
+	}
 }
 
 func TestStateLockSerialization(t *testing.T) {
