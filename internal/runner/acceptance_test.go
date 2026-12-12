@@ -270,7 +270,7 @@ func (f *fakeMFServer) handle(w http.ResponseWriter, r *http.Request) {
 	f.totalRequests++
 	if r.Method == http.MethodPost {
 		f.postCalls++
-		if prefixMatched && strings.HasPrefix(routePath, "/accounts") {
+		if prefixMatched && (routePath == "/faggregation_queue2" || strings.HasPrefix(routePath, "/accounts")) {
 			f.refreshPostPaths = append(f.refreshPostPaths, r.URL.Path)
 		}
 	}
@@ -290,7 +290,7 @@ func (f *fakeMFServer) handle(w http.ResponseWriter, r *http.Request) {
 		f.handlePasswordSubmit(w, r)
 	case r.Method == http.MethodPost && routePath == "/sign_in/totp":
 		f.handleTOTPSubmit(w, r)
-	case r.Method == http.MethodPost && routePath == "/accounts/refresh_all":
+	case r.Method == http.MethodPost && routePath == "/faggregation_queue2":
 		f.handleRefresh(w, r)
 	default:
 		http.NotFound(w, r)
@@ -335,7 +335,7 @@ func (f *fakeMFServer) handleVerify(w http.ResponseWriter, r *http.Request) {
 
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta name="csrf-token" content="%s"></head><body data-mf-authenticated="true"><div id="accounts_summary">Summary</div><a href="%s/accounts/refresh_all">Refresh</a></body></html>`, csrf, basePath)
+		_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta name="csrf-token" content="%s"></head><body data-mf-authenticated="true"><div id="accounts_summary">Summary</div><a data-remote="true" data-method="post" href="%s/faggregation_queue2">Refresh</a></body></html>`, csrf, basePath)
 		return
 	}
 
@@ -623,7 +623,7 @@ func (f *fakeMFServer) handleRefresh(w http.ResponseWriter, r *http.Request) {
 	case refreshRelativeSignInForm200:
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `<html><body><form action="sign_in/password" method="post"><input type="password" name="password"></form></body></html>`)
+		_, _ = io.WriteString(w, `<html><body><form action="accounts/sign_in/password" method="post"><input type="password" name="password"></form></body></html>`)
 		return
 
 	case refreshGatewayCAPTCHA502:
@@ -1510,8 +1510,8 @@ func TestAcceptance_AmbiguousRefreshRedirects307And308BlockSameDayRerun(t *testi
 			if postsAfterR1 != 1 {
 				t.Fatalf("postCalls after 1st Run = %d, want 1", postsAfterR1)
 			}
-			if len(pathsAfterR1) != 1 || pathsAfterR1[0] != "/accounts/refresh_all" {
-				t.Fatalf("refreshPostPaths after 1st Run = %v, want [/accounts/refresh_all]", pathsAfterR1)
+			if len(pathsAfterR1) != 1 || pathsAfterR1[0] != "/faggregation_queue2" {
+				t.Fatalf("refreshPostPaths after 1st Run = %v, want [/faggregation_queue2]", pathsAfterR1)
 			}
 
 			rec, loadErr := h.store.LoadRefreshRecord()
@@ -1594,8 +1594,8 @@ func TestAcceptance_RefreshSignInRedirectTriggersSingleReauthRetry(t *testing.T)
 	if refreshes != 1 {
 		t.Fatalf("successful refreshCalls = %d, want 1", refreshes)
 	}
-	if len(pathsAfterR1) != 2 || pathsAfterR1[0] != "/accounts/refresh_all" || pathsAfterR1[1] != "/accounts/refresh_all" {
-		t.Fatalf("refreshPostPaths = %v, want two POSTs to /accounts/refresh_all", pathsAfterR1)
+	if len(pathsAfterR1) != 2 || pathsAfterR1[0] != "/faggregation_queue2" || pathsAfterR1[1] != "/faggregation_queue2" {
+		t.Fatalf("refreshPostPaths = %v, want two POSTs to /faggregation_queue2", pathsAfterR1)
 	}
 
 	// Same-day rerun skips with no additional POSTs.
@@ -1936,8 +1936,8 @@ func TestAcceptance_ProxyBaseURLSignInRedirectTriggersSingleReauthRetry(t *testi
 	if refreshes != 1 {
 		t.Fatalf("successful refreshCalls = %d, want 1", refreshes)
 	}
-	if len(pathsAfterR1) != 2 || pathsAfterR1[0] != "/proxy/accounts/refresh_all" || pathsAfterR1[1] != "/proxy/accounts/refresh_all" {
-		t.Fatalf("refreshPostPaths = %v, want two POSTs to /proxy/accounts/refresh_all", pathsAfterR1)
+	if len(pathsAfterR1) != 2 || pathsAfterR1[0] != "/proxy/faggregation_queue2" || pathsAfterR1[1] != "/proxy/faggregation_queue2" {
+		t.Fatalf("refreshPostPaths = %v, want two POSTs to /proxy/faggregation_queue2", pathsAfterR1)
 	}
 
 	// Same-day rerun skips with no additional POSTs.

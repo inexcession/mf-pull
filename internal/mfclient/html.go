@@ -596,6 +596,7 @@ func hasAuthenticatedSignals(s pageSignals) bool {
 	}
 	return containsAny(s.searchable,
 		"accounts_summary",
+		"faggregation_queue2",
 		"refresh_all",
 		"logout",
 		"sign_out",

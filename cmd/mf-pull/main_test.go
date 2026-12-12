@@ -113,7 +113,7 @@ func newFakeMFServer(t *testing.T, expectedTOTP string, rejectCreds bool) *fakeM
 		http.Redirect(w, r, "/accounts", http.StatusFound)
 	})
 
-	mux.HandleFunc("POST /accounts/refresh_all", func(w http.ResponseWriter, r *http.Request) {
+	mux.HandleFunc("POST /faggregation_queue2", func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie("mf_session")
 		if err != nil || c.Value != testCookie {
 			w.WriteHeader(http.StatusUnauthorized)

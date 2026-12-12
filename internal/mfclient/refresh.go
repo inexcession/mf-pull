@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"mime"
 	"net/http"
 	"strings"
 )
@@ -27,8 +28,12 @@ const (
 func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 	refreshURL := joinEndpointURL(c.baseURL, c.endpoints.RefreshPath)
 	headers := map[string]string{
-		"Accept":           "application/json",
+		"Accept":           "text/javascript, application/javascript, application/json;q=0.9, */*;q=0.01",
 		"X-Requested-With": "XMLHttpRequest",
+		"Referer":          joinEndpointURL(c.baseURL, c.endpoints.VerifyPath),
+	}
+	if c.baseURL != nil && c.baseURL.Scheme != "" && c.baseURL.Host != "" {
+		headers["Origin"] = c.baseURL.Scheme + "://" + c.baseURL.Host
 	}
 	if token := c.getCSRFToken(); token != "" {
 		headers["X-CSRF-Token"] = token
@@ -55,6 +60,15 @@ func (c *Client) RequestBulkRefresh(ctx context.Context) (RefreshAck, error) {
 
 	if res.statusCode == http.StatusAccepted || res.statusCode == http.StatusOK {
 		ack, verdict := classifyJSONRefreshBody(res.body)
+		switch verdict {
+		case refreshBodyAcknowledged:
+			return ack, nil
+		case refreshBodyRejected:
+			return RefreshAck{}, ErrUnacknowledgedRefresh
+		case refreshBodyUnknown:
+		}
+
+		ack, verdict = classifyJSRefreshBody(res.contentType, res.body)
 		switch verdict {
 		case refreshBodyAcknowledged:
 			return ack, nil
@@ -135,4 +149,35 @@ func isAcceptedRefreshStatus(status string) bool {
 	default:
 		return false
 	}
+}
+
+func isJavaScriptContentType(contentType string) bool {
+	if strings.TrimSpace(contentType) == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "text/javascript", "application/javascript", "application/ecmascript", "application/x-ecmascript":
+		return true
+	default:
+		return false
+	}
+}
+
+func classifyJSRefreshBody(contentType, body string) (RefreshAck, refreshBodyVerdict) {
+	if !isJavaScriptContentType(contentType) || strings.TrimSpace(body) == "" {
+		return RefreshAck{}, refreshBodyUnknown
+	}
+	hasLoadingShow := strings.Contains(body, "js-hidden-loading-") && strings.Contains(body, ".show()")
+	hasRecorrectToggle := strings.Contains(body, "js-recorrect-form-") || strings.Contains(body, "js-recorrect-disabled-btn-")
+	if hasLoadingShow && hasRecorrectToggle {
+		return RefreshAck{
+			Status:           "updating",
+			AccountsUpdating: true,
+		}, refreshBodyAcknowledged
+	}
+	return RefreshAck{}, refreshBodyRejected
 }

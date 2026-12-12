@@ -1256,7 +1256,7 @@ func TestRunRefreshTimeoutStillDeliversWebhookAlertAndBlocksSameDayRetry(t *test
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte(`<html><head><meta name="csrf-token" content="csrf-1"></head><body data-mf-authenticated="true"><div id="accounts_summary">OK</div></body></html>`))
 	})
-	mfMux.HandleFunc("POST /accounts/refresh_all", func(_ http.ResponseWriter, r *http.Request) {
+	mfMux.HandleFunc("POST /faggregation_queue2", func(_ http.ResponseWriter, r *http.Request) {
 		refreshCalls.Add(1)
 		refreshOnce.Do(func() {
 			close(refreshReceived)
@@ -2068,7 +2068,7 @@ func TestRunCancellationBeforeVsDuringRefreshDispatch(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte(`<html><head><meta name="csrf-token" content="csrf-1"></head><body data-mf-authenticated="true"><div id="accounts_summary">OK</div></body></html>`))
 		})
-		mfMux.HandleFunc("POST /accounts/refresh_all", func(_ http.ResponseWriter, r *http.Request) {
+		mfMux.HandleFunc("POST /faggregation_queue2", func(_ http.ResponseWriter, r *http.Request) {
 			if refreshCalls.Add(1) == 1 {
 				close(refreshEntered)
 			}

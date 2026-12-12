@@ -58,7 +58,7 @@ func DefaultEndpoints() Endpoints {
 		SignInPath:         "/sign_in",
 		PasswordSubmitPath: "/sign_in/password",
 		TOTPSubmitPath:     "/sign_in/totp",
-		RefreshPath:        "/accounts/refresh_all",
+		RefreshPath:        "/faggregation_queue2",
 	}
 }
 
@@ -305,10 +305,11 @@ func (c *Client) isConfirmedAuthFormAction(responseURL *url.URL, rawAction strin
 }
 
 type httpResult struct {
-	statusCode int
-	finalURL   *url.URL
-	location   *url.URL
-	body       string
+	statusCode  int
+	finalURL    *url.URL
+	location    *url.URL
+	contentType string
+	body        string
 }
 
 func (c *Client) doAndRead(
@@ -367,10 +368,11 @@ func (c *Client) doAndRead(
 	}
 
 	return httpResult{
-		statusCode: resp.StatusCode,
-		finalURL:   finalURL,
-		location:   location,
-		body:       bodyStr,
+		statusCode:  resp.StatusCode,
+		finalURL:    finalURL,
+		location:    location,
+		contentType: resp.Header.Get("Content-Type"),
+		body:        bodyStr,
 	}, nil
 }
 

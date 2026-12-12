@@ -149,6 +149,30 @@ func TestCheckSession(t *testing.T) {
 		}
 	})
 
+	t.Run("authenticated page with faggregation_queue2 link succeeds", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/accounts" {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body><a class="btn btn-warning" data-remote="true" rel="nofollow" data-method="post" href="/faggregation_queue2">一括更新</a></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: srv.URL},
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		if err := c.CheckSession(t.Context()); err != nil {
+			t.Fatalf("CheckSession() error = %v, want nil", err)
+		}
+	})
+
 	t.Run("302 redirect to sign_in", func(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/sign_in", http.StatusFound)
@@ -1037,12 +1061,12 @@ func TestRequestBulkRefresh(t *testing.T) {
 			switch r.URL.Path {
 			case "/accounts":
 				_, _ = w.Write([]byte(`<html><head><meta name="csrf-token" content="csrf-refresh-123"></head><body data-mf-authenticated="true">OK</body></html>`))
-			case "/accounts/refresh_all":
+			case "/faggregation_queue2":
 				if r.Method != http.MethodPost {
 					t.Fatalf("method = %s, want POST", r.Method)
 				}
-				if r.Header.Get("Accept") != "application/json" {
-					t.Fatalf("Accept = %q, want application/json", r.Header.Get("Accept"))
+				if accept := r.Header.Get("Accept"); !strings.Contains(accept, "text/javascript") || !strings.Contains(accept, "application/json") {
+					t.Fatalf("Accept = %q, want text/javascript and application/json", accept)
 				}
 				if r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
 					t.Fatalf("X-Requested-With = %q, want XMLHttpRequest", r.Header.Get("X-Requested-With"))
@@ -1205,7 +1229,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 	t.Run("200 queued JSON with login in informational message", func(t *testing.T) {
 		var postCount atomic.Int32
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+			if r.Method == http.MethodPost && r.URL.Path == "/faggregation_queue2" {
 				postCount.Add(1)
 			}
 			w.Header().Set("Content-Type", "application/json")
@@ -1344,7 +1368,13 @@ func TestRequestBulkRefresh(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		c, err := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:     srv.URL,
+				RefreshPath: "/accounts/refresh_all",
+			},
+			HTTPClient: srv.Client(),
+		})
 		if err != nil {
 			t.Fatalf("New() error = %v", err)
 		}
@@ -1362,7 +1392,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 
 	t.Run("200 HTML genuine sign-in form with /proxy base URL", func(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodPost || r.URL.Path != "/proxy/accounts/refresh_all" {
+			if r.Method != http.MethodPost || r.URL.Path != "/proxy/faggregation_queue2" {
 				http.NotFound(w, r)
 				return
 			}
@@ -1573,7 +1603,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 		var signInCalls atomic.Int32
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/accounts/refresh_all":
+			case "/faggregation_queue2":
 				if r.Method == http.MethodPost {
 					postCount.Add(1)
 				}
@@ -1606,7 +1636,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 		var signInCalls atomic.Int32
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/proxy/accounts/refresh_all":
+			case "/proxy/faggregation_queue2":
 				if r.Method == http.MethodPost {
 					postCount.Add(1)
 				}
@@ -1639,7 +1669,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 		var signInCalls atomic.Int32
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/proxy/accounts/refresh_all":
+			case "/proxy/faggregation_queue2":
 				if r.Method == http.MethodPost {
 					postCount.Add(1)
 				}
@@ -1681,7 +1711,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 		defer idSrv.Close()
 
 		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+			if r.Method == http.MethodPost && r.URL.Path == "/faggregation_queue2" {
 				postCount.Add(1)
 			}
 			http.Redirect(w, r, idSrv.URL+"/sign_in", http.StatusFound)
@@ -1716,7 +1746,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
-			case "/accounts/refresh_all":
+			case "/faggregation_queue2":
 				if r.Method == http.MethodPost {
 					postCount.Add(1)
 				}
@@ -1758,7 +1788,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 		defer idSrv.Close()
 
 		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+			if r.Method == http.MethodPost && r.URL.Path == "/faggregation_queue2" {
 				postCount.Add(1)
 			}
 			http.Redirect(w, r, idSrv.URL+"/oauth/authorize", http.StatusFound)
@@ -1798,7 +1828,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 		defer idSrv.Close()
 
 		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method == http.MethodPost && r.URL.Path == "/accounts/refresh_all" {
+			if r.Method == http.MethodPost && r.URL.Path == "/faggregation_queue2" {
 				postCount.Add(1)
 			}
 			http.Redirect(w, r, idSrv.URL+"/maintenance", http.StatusTemporaryRedirect)
@@ -1855,7 +1885,7 @@ func TestRequestBulkRefresh(t *testing.T) {
 
 				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					switch r.URL.Path {
-					case "/accounts/refresh_all":
+					case "/faggregation_queue2":
 						if r.Method == http.MethodPost {
 							postCount.Add(1)
 						}
@@ -1961,6 +1991,102 @@ func TestRequestBulkRefresh(t *testing.T) {
 		_, err = c.RequestBulkRefresh(t.Context())
 		if !errors.Is(err, ErrTransportInterrupted) {
 			t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrTransportInterrupted)
+		}
+	})
+
+	t.Run("200 text/javascript Rails UJS bulk refresh acknowledgement", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/accounts":
+				_, _ = w.Write([]byte(`<html><head><meta name="csrf-token" content="csrf-ujs-123"></head><body data-mf-authenticated="true">OK</body></html>`))
+			case "/faggregation_queue2":
+				if r.Method != http.MethodPost {
+					t.Fatalf("method = %s, want POST", r.Method)
+				}
+				if r.Header.Get("X-Requested-With") != "XMLHttpRequest" {
+					t.Fatalf("X-Requested-With = %q, want XMLHttpRequest", r.Header.Get("X-Requested-With"))
+				}
+				if r.Header.Get("X-CSRF-Token") != "csrf-ujs-123" {
+					t.Fatalf("X-CSRF-Token = %q, want csrf-ujs-123", r.Header.Get("X-CSRF-Token"))
+				}
+				if !strings.HasSuffix(r.Header.Get("Referer"), "/accounts") {
+					t.Fatalf("Referer = %q, want suffix /accounts", r.Header.Get("Referer"))
+				}
+				if r.Header.Get("Origin") == "" {
+					t.Fatal("Origin header = empty, want non-empty")
+				}
+				w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("$('[id^=js-recorrect-form-]').hide();\n$('[id^=js-recorrect-disabled-btn-]').show();\n$('[id^=js-hidden-loading-]').show();\n"))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+		if checkErr := c.CheckSession(t.Context()); checkErr != nil {
+			t.Fatalf("CheckSession() error = %v", checkErr)
+		}
+
+		ack, err := c.RequestBulkRefresh(t.Context())
+		if err != nil {
+			t.Fatalf("RequestBulkRefresh() error = %v", err)
+		}
+		if ack.Status != "updating" || !ack.AccountsUpdating {
+			t.Fatalf("ack = %+v, want status=updating accounts_updating=true", ack)
+		}
+	})
+
+	t.Run("200 non-acknowledging JavaScript and mismatched content-type rejected", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			contentType string
+			body        string
+		}{
+			{
+				name:        "alert error JS",
+				contentType: "text/javascript; charset=utf-8",
+				body:        `alert("refresh failed");`,
+			},
+			{
+				name:        "location redirect JS",
+				contentType: "application/javascript",
+				body:        `window.location.href = "/sign_in";`,
+			},
+			{
+				name:        "empty 200 JS",
+				contentType: "text/javascript; charset=utf-8",
+				body:        "   \n ",
+			},
+			{
+				name:        "text/html containing JS marker strings",
+				contentType: "text/html; charset=utf-8",
+				body:        `$('[id^=js-recorrect-form-]').hide(); $('[id^=js-hidden-loading-]').show();`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					w.Header().Set("Content-Type", tc.contentType)
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(tc.body))
+				}))
+				defer srv.Close()
+
+				c, newErr := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client()})
+				if newErr != nil {
+					t.Fatalf("New() error = %v", newErr)
+				}
+				_, err := c.RequestBulkRefresh(t.Context())
+				if !errors.Is(err, ErrUnacknowledgedRefresh) {
+					t.Fatalf("RequestBulkRefresh() error = %v, want %v", err, ErrUnacknowledgedRefresh)
+				}
+			})
 		}
 	})
 }
