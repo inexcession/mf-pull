@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 
@@ -37,10 +38,12 @@ func (c *Client) CheckSession(ctx context.Context) error {
 	}
 
 	if isInteractiveChallenge(res.body) {
+		c.logAuthDiagnostic(ctx, "check_session_challenge", res, extractMFIDSPAPage(res.body).mainID)
 		return ErrInteractiveChallenge
 	}
 
 	if isSignInPage(res.body) || isTOTPPage(res.body) {
+		c.logAuthDiagnostic(ctx, "check_session_unauthenticated", res, extractMFIDSPAPage(res.body).mainID)
 		return ErrSessionExpired
 	}
 
@@ -55,6 +58,7 @@ func (c *Client) CheckSession(ctx context.Context) error {
 		return nil
 	}
 
+	c.logAuthDiagnostic(ctx, "check_session_unauthenticated", res, extractMFIDSPAPage(res.body).mainID)
 	return ErrSessionExpired
 }
 
@@ -218,13 +222,19 @@ func (c *Client) submitTOTP(
 		return err
 	}
 	if isInteractiveChallenge(res3.body) {
+		c.logAuthDiagnostic(ctx, "totp_challenge", res3, extractMFIDSPAPage(res3.body).mainID)
 		return ErrInteractiveChallenge
 	}
-	if res3.statusCode == http.StatusUnauthorized ||
-		res3.statusCode == http.StatusForbidden ||
-		isTOTPPage(res3.body) ||
-		isSignInPage(res3.body) ||
-		hasAuthErrorIndicator(res3.body) {
+	if res3.statusCode == http.StatusUnauthorized || res3.statusCode == http.StatusForbidden {
+		c.logAuthDiagnostic(ctx, "totp_rejected", res3, extractMFIDSPAPage(res3.body).mainID)
+		return ErrInvalidTOTP
+	}
+	if !sameOrigin(c.baseURL, c.idURL) && sameOrigin(res3.finalURL, c.baseURL) && res3.statusCode < http.StatusBadRequest {
+		return nil
+	}
+	if !isAuthenticatedPage(res3.body) &&
+		(isTOTPPage(res3.body) || isSignInPage(res3.body) || hasAuthErrorIndicator(res3.body)) {
+		c.logAuthDiagnostic(ctx, "totp_rejected", res3, extractMFIDSPAPage(res3.body).mainID)
 		return ErrInvalidTOTP
 	}
 	if res3.statusCode >= http.StatusBadRequest {
@@ -268,6 +278,7 @@ func (c *Client) signInMFIDSPA(
 			return ErrInteractiveChallenge
 		}
 		if res.statusCode == http.StatusUnauthorized || res.statusCode == http.StatusForbidden {
+			c.logAuthDiagnostic(ctx, "email_rejected", res, extractMFIDSPAPage(res.body).mainID)
 			return ErrInvalidCredentials
 		}
 		if res.statusCode >= http.StatusBadRequest {
@@ -276,6 +287,7 @@ func (c *Client) signInMFIDSPA(
 
 		spa = extractMFIDSPAPage(res.body)
 		if spa.stage == mfidStageEmail {
+			c.logAuthDiagnostic(ctx, "email_rejected", res, spa.mainID)
 			return ErrInvalidCredentials
 		}
 	}
@@ -319,6 +331,7 @@ func (c *Client) signInMFIDSPA(
 			return ErrInteractiveChallenge
 		}
 		if res.statusCode == http.StatusUnauthorized || res.statusCode == http.StatusForbidden {
+			c.logAuthDiagnostic(ctx, "password_rejected", res, extractMFIDSPAPage(res.body).mainID)
 			return ErrInvalidCredentials
 		}
 
@@ -330,12 +343,15 @@ func (c *Client) signInMFIDSPA(
 				return err
 			}
 		case spa.stage == mfidStagePasskeyPromo:
+		case !sameOrigin(c.baseURL, c.idURL) && sameOrigin(res.finalURL, c.baseURL) && res.statusCode < http.StatusBadRequest:
+			return c.CheckSession(ctx)
 		case isTOTPPage(res.body):
 			if err = c.submitTOTP(ctx, signInCtx, creds, res); err != nil {
 				return err
 			}
 			return c.CheckSession(ctx)
 		case spa.stage == mfidStagePassword || spa.stage == mfidStageEmail || isSignInPage(res.body) || hasAuthErrorIndicator(res.body):
+			c.logAuthDiagnostic(ctx, "password_rejected", res, spa.mainID)
 			return ErrInvalidCredentials
 		case res.statusCode >= http.StatusBadRequest:
 			return c.scrubber.ScrubError(fmt.Errorf("password submit failed with status %d", res.statusCode))
@@ -401,18 +417,25 @@ func (c *Client) submitMFIDSPATOTP(
 	if err != nil {
 		return httpResult{}, mfidSPAPage{}, err
 	}
+	spa3 := extractMFIDSPAPage(res3.body)
 	if isInteractiveChallenge(res3.body) {
+		c.logAuthDiagnostic(ctx, "totp_challenge", res3, spa3.mainID)
 		return httpResult{}, mfidSPAPage{}, ErrInteractiveChallenge
 	}
+	if res3.statusCode == http.StatusUnauthorized || res3.statusCode == http.StatusForbidden {
+		c.logAuthDiagnostic(ctx, "totp_rejected", res3, spa3.mainID)
+		return httpResult{}, mfidSPAPage{}, ErrInvalidTOTP
+	}
+	if !sameOrigin(c.baseURL, c.idURL) && sameOrigin(res3.finalURL, c.baseURL) && res3.statusCode < http.StatusBadRequest {
+		return res3, spa3, nil
+	}
 
-	spa3 := extractMFIDSPAPage(res3.body)
-	if res3.statusCode == http.StatusUnauthorized ||
-		res3.statusCode == http.StatusForbidden ||
-		spa3.stage == mfidStageTOTP ||
+	if spa3.stage == mfidStageTOTP ||
 		spa3.stage == mfidStageEmail ||
 		spa3.stage == mfidStagePassword ||
-		(spa3.stage == mfidStageNone && (isTOTPPage(res3.body) || isSignInPage(res3.body))) ||
-		hasAuthErrorIndicator(res3.body) {
+		(spa3.stage == mfidStageNone && !isAuthenticatedPage(res3.body) &&
+			(isTOTPPage(res3.body) || isSignInPage(res3.body) || hasAuthErrorIndicator(res3.body))) {
+		c.logAuthDiagnostic(ctx, "totp_rejected", res3, spa3.mainID)
 		return httpResult{}, mfidSPAPage{}, ErrInvalidTOTP
 	}
 	if res3.statusCode >= http.StatusBadRequest {
@@ -420,6 +443,27 @@ func (c *Client) submitMFIDSPATOTP(
 	}
 
 	return res3, spa3, nil
+}
+
+func (c *Client) logAuthDiagnostic(ctx context.Context, stage string, res httpResult, mainID string) {
+	if c.logger == nil {
+		return
+	}
+	finalHost := ""
+	finalPath := ""
+	if res.finalURL != nil {
+		finalHost = res.finalURL.Host
+		finalPath = res.finalURL.Path
+	}
+	c.logger.WarnContext(
+		ctx,
+		"authentication stage diagnostic",
+		slog.String("stage", stage),
+		slog.Int("status_code", res.statusCode),
+		slog.String("final_host", finalHost),
+		slog.String("final_path", finalPath),
+		slog.String("main_id", mainID),
+	)
 }
 
 func buildMFIDSPAFormValues(spa mfidSPAPage) url.Values {

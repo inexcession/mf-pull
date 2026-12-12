@@ -125,6 +125,30 @@ func TestCheckSession(t *testing.T) {
 		}
 	})
 
+	t.Run("authenticated page mentioning 2fa and authenticator settings succeeds", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != "/accounts" {
+				http.NotFound(w, r)
+				return
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<html><body><a href="/accounts/refresh_all">Refresh</a><a href="/settings/two_factor">2FA Authenticator</a><input aria-invalid="false"></body></html>`))
+		}))
+		defer srv.Close()
+
+		c, err := New(Config{
+			Endpoints:  Endpoints{BaseURL: srv.URL},
+			HTTPClient: srv.Client(),
+		})
+		if err != nil {
+			t.Fatalf("New() error = %v", err)
+		}
+
+		if err := c.CheckSession(t.Context()); err != nil {
+			t.Fatalf("CheckSession() error = %v, want nil", err)
+		}
+	})
+
 	t.Run("302 redirect to sign_in", func(t *testing.T) {
 		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			http.Redirect(w, r, "/sign_in", http.StatusFound)
@@ -3177,6 +3201,80 @@ func TestSignIn_MFIDSPATwoStepOAuthFlow(t *testing.T) {
 		if creds.emailCalls.Load() != 0 || creds.passCalls.Load() != 0 || creds.totpCalls.Load() != 0 {
 			t.Fatalf("credentials accessed despite disallowed OAuth redirect: email=%d pass=%d totp=%d",
 				creds.emailCalls.Load(), creds.passCalls.Load(), creds.totpCalls.Load())
+		}
+	})
+
+	t.Run("TOTP redirect to app dashboard containing aria-invalid and 2fa settings link succeeds", func(t *testing.T) {
+		var appSrv *httptest.Server
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectURI := appSrv.URL + "/auth/mfid/callback"
+			authParamsJSON := fmt.Sprintf(`{"clientId":%q,"redirectUri":%q,"state":%q}`, clientID, redirectURI, oauthState)
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				if r.URL.Query().Get("client_id") == "" {
+					_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-0", "js-no-auth-sessions-new", "{}", `""`, "null")))
+					return
+				}
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-1", "js-no-auth-sessions-new", authParamsJSON, `""`, "null")))
+			case r.Method == http.MethodGet && r.URL.Path == "/oauth/authorize":
+				http.Redirect(w, r, "/sign_in?client_id="+clientID, http.StatusFound)
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/email":
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-2", "js-no-auth-sessions-password", authParamsJSON, `""`, fmt.Sprintf("%q", userEmail))))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in":
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-3", "js-no-auth-two-factor-auths-totp", authParamsJSON, `""`, "null")))
+			case r.Method == http.MethodPost && r.URL.Path == "/two_factor_auth":
+				http.Redirect(w, r, redirectURI+"?code="+oauthCode, http.StatusFound)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer idSrv.Close()
+
+		appSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sign_in":
+				http.Redirect(w, r, idSrv.URL+"/oauth/authorize?client_id="+clientID, http.StatusFound)
+			case "/auth/mfid/callback":
+				http.SetCookie(w, &http.Cookie{
+					Name:     "_mf_session",
+					Value:    "app-session-after-totp",
+					Path:     "/",
+					HttpOnly: true,
+					Secure:   true,
+				})
+				http.Redirect(w, r, "/", http.StatusFound)
+			case "/":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<html><body><div class="invalid-feedback" aria-invalid="false">Dashboard</div><a href="/settings/two_factor">2FA</a></body></html>`))
+			case "/accounts":
+				sessCookie, cErr := r.Cookie("_mf_session")
+				if cErr != nil || sessCookie.Value != "app-session-after-totp" {
+					http.Redirect(w, r, "/sign_in", http.StatusFound)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<html><body><a href="/accounts/refresh_all">Refresh</a><a href="/settings/two_factor">Two-Factor Auth</a><input aria-invalid="false"></body></html>`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer appSrv.Close()
+
+		c, newErr := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   appSrv.URL,
+				IDBaseURL: idSrv.URL,
+			},
+			HTTPClient: newTestTLSClient(appSrv, idSrv),
+			Clock:      clk,
+		})
+		if newErr != nil {
+			t.Fatalf("New() error = %v", newErr)
+		}
+
+		creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: seed}
+		if signInErr := c.SignIn(t.Context(), creds); signInErr != nil {
+			t.Fatalf("SignIn() error = %v, want nil", signInErr)
 		}
 	})
 }

@@ -19,6 +19,7 @@ const (
 
 type mfidSPAPage struct {
 	stage               mfidSPAStage
+	mainID              string
 	csrfToken           string
 	authorizationParams map[string]string
 	authParamsQuery     string
@@ -487,21 +488,26 @@ func isTOTPPage(body string) bool {
 }
 
 func isTOTPPageSignals(s pageSignals) bool {
-	if s.mfPage == "totp" || s.mfPage == "two_factor" || s.mainID == string(mfidStageTOTP) {
+	if s.mfPage == "totp" ||
+		s.mfPage == "two_factor" ||
+		s.mainID == string(mfidStageTOTP) ||
+		strings.Contains(s.searchable, "otp_attempt") {
 		return true
 	}
-	return containsAny(s.searchable,
-		"otp_attempt",
-		"totp",
-		"two_factor",
-		"two-factor",
-		"2fa",
-		"one-time",
-		"one_time",
-		"verification_code",
-		"otp_code",
-		"authenticator",
-	)
+	if !hasAuthenticatedSignals(s) {
+		return containsAny(s.searchable,
+			"totp",
+			"two_factor",
+			"two-factor",
+			"2fa",
+			"one-time",
+			"one_time",
+			"verification_code",
+			"otp_code",
+			"authenticator",
+		)
+	}
+	return false
 }
 
 func isSignInPage(body string) bool {
@@ -637,9 +643,10 @@ func extractMFIDSPAPage(body string) mfidSPAPage {
 		if n.Type != html.ElementNode {
 			continue
 		}
-		if n.Data == "main" && page.stage == mfidStageNone {
-			if idVal, ok := attrValue(n, "id"); ok {
-				switch mfidSPAStage(strings.ToLower(idVal)) {
+		if n.Data == "main" && page.mainID == "" {
+			if idVal, ok := attrValue(n, "id"); ok && idVal != "" {
+				page.mainID = strings.ToLower(idVal)
+				switch mfidSPAStage(page.mainID) {
 				case mfidStageEmail:
 					page.stage = mfidStageEmail
 				case mfidStagePassword:
