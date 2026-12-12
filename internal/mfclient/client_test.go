@@ -2784,3 +2784,399 @@ func TestCookieMaxAgePrecedenceOverExpires(t *testing.T) {
 		}
 	})
 }
+
+func renderMFIDSPAPage(csrf, mainID, authParamsJSON, authQueryJSON, emailJSON string) string {
+	if authParamsJSON == "" {
+		authParamsJSON = `{}`
+	}
+	if authQueryJSON == "" {
+		authQueryJSON = `""`
+	}
+	if emailJSON == "" {
+		emailJSON = `null`
+	}
+	return fmt.Sprintf(`<!DOCTYPE html>
+<html lang="ja">
+<head>
+<script>
+window.gon={};gon.emailValue=%s;gon.authorizationParams=%s;gon.authorizationParamsQueryString=%s;
+</script>
+<meta name="csrf-token" content="%s" />
+</head>
+<body>
+<main id="%s"></main>
+</body>
+</html>`, emailJSON, authParamsJSON, authQueryJSON, csrf, mainID)
+}
+
+func TestSignIn_MFIDSPATwoStepOAuthFlow(t *testing.T) {
+	t.Parallel()
+
+	fixedNow := time.Date(2026, 12, 12, 3, 25, 0, 0, time.UTC)
+	clk := clock.NewFixed(fixedNow)
+	seed := "JBSWY3DPEHPK3PXP"
+	expectedTOTP, err := totp.Generate(seed, fixedNow)
+	if err != nil {
+		t.Fatalf("totp.Generate() error = %v", err)
+	}
+
+	const (
+		userEmail    = "alice@example.com"
+		userPassword = "super-secret-password-99"
+		oauthState   = "state-xyz-123"
+		oauthCode    = "auth-code-abc"
+		clientID     = "client-id-123"
+	)
+
+	t.Run("full dual-origin OAuth, two-step email+password, TOTP, and passkey promo skip", func(t *testing.T) {
+		var appSrv *httptest.Server
+		var idSrv *httptest.Server
+		var sawAppSignIn, sawOAuthAuth, sawEmailPost, sawPasswordPost, sawTOTPPost, sawPasskeySkip, sawCallback atomic.Bool
+
+		idSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			redirectURI := appSrv.URL + "/auth/mfid/callback"
+			authParamsJSON := fmt.Sprintf(
+				`{"clientId":%q,"redirectUri":%q,"responseType":"code","scope":"openid email","state":%q,"codeChallenge":"chal-1","codeChallengeMethod":"S256","nonce":"nonce-1"}`,
+				clientID, redirectURI, oauthState,
+			)
+			rawQuery := url.Values{
+				"client_id":             {clientID},
+				"code_challenge":        {"chal-1"},
+				"code_challenge_method": {"S256"},
+				"nonce":                 {"nonce-1"},
+				"redirect_uri":          {redirectURI},
+				"response_type":         {"code"},
+				"scope":                 {"openid email"},
+				"state":                 {oauthState},
+			}.Encode()
+			authQueryJSON := fmt.Sprintf("%q", rawQuery)
+			authQueryJSON = strings.ReplaceAll(authQueryJSON, "&", `\u0026`)
+
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				if r.URL.Query().Get("client_id") == "" {
+					w.WriteHeader(http.StatusOK)
+					_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-uninit", "js-no-auth-sessions-new", "{}", `""`, "null")))
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-email-1", "js-no-auth-sessions-new", authParamsJSON, authQueryJSON, "null")))
+
+			case r.Method == http.MethodGet && r.URL.Path == "/oauth/authorize":
+				sawOAuthAuth.Store(true)
+				if got := r.URL.Query().Get("state"); got != oauthState {
+					t.Errorf("oauth state = %q, want %q", got, oauthState)
+				}
+				http.Redirect(w, r, "/sign_in?"+rawQuery, http.StatusFound)
+
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/email":
+				sawEmailPost.Store(true)
+				if parseErr := r.ParseForm(); parseErr != nil {
+					t.Fatalf("ParseForm email: %v", parseErr)
+				}
+				if got := r.FormValue("authenticity_token"); got != "csrf-email-1" {
+					t.Fatalf("email csrf = %q, want csrf-email-1", got)
+				}
+				if got := r.FormValue("_method"); got != "post" {
+					t.Fatalf("email _method = %q, want post", got)
+				}
+				if got := r.FormValue("mfid_user[email]"); got != userEmail {
+					t.Fatalf("email = %q, want %q", got, userEmail)
+				}
+				if got := r.FormValue("clientId"); got != clientID {
+					t.Fatalf("email clientId = %q, want %q", got, clientID)
+				}
+				if got := r.FormValue("state"); got != oauthState {
+					t.Fatalf("email state = %q, want %q", got, oauthState)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-pw-2", "js-no-auth-sessions-password", authParamsJSON, authQueryJSON, fmt.Sprintf("%q", userEmail))))
+
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in":
+				sawPasswordPost.Store(true)
+				if parseErr := r.ParseForm(); parseErr != nil {
+					t.Fatalf("ParseForm password: %v", parseErr)
+				}
+				if got := r.FormValue("authenticity_token"); got != "csrf-pw-2" {
+					t.Fatalf("password csrf = %q, want csrf-pw-2", got)
+				}
+				if got := r.FormValue("_method"); got != "post" {
+					t.Fatalf("password _method = %q, want post", got)
+				}
+				if got := r.FormValue("mfid_user[email]"); got != userEmail {
+					t.Fatalf("password email = %q, want %q", got, userEmail)
+				}
+				if got := r.FormValue("mfid_user[password]"); got != userPassword {
+					t.Fatalf("password mismatch")
+				}
+				if got := r.FormValue("codeChallenge"); got != "chal-1" {
+					t.Fatalf("password codeChallenge = %q, want chal-1", got)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-totp-3", "js-no-auth-two-factor-auths-totp", authParamsJSON, authQueryJSON, "null")))
+
+			case r.Method == http.MethodPost && r.URL.Path == "/two_factor_auth":
+				sawTOTPPost.Store(true)
+				if parseErr := r.ParseForm(); parseErr != nil {
+					t.Fatalf("ParseForm totp: %v", parseErr)
+				}
+				if got := r.FormValue("authenticity_token"); got != "csrf-totp-3" {
+					t.Fatalf("totp csrf = %q, want csrf-totp-3", got)
+				}
+				if got := r.FormValue("_method"); got != "post" {
+					t.Fatalf("totp _method = %q, want post", got)
+				}
+				if got := r.FormValue("otp_attempt"); got != expectedTOTP {
+					t.Fatalf("otp_attempt = %q, want %q", got, expectedTOTP)
+				}
+				if got := r.FormValue("nonce"); got != "nonce-1" {
+					t.Fatalf("totp nonce = %q, want nonce-1", got)
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-promo-4", "js-mfid-users-passkey-promotions-show", authParamsJSON, authQueryJSON, "null")))
+
+			case r.Method == http.MethodGet && r.URL.Path == "/passkey_promotion/finalize_passkey_setup":
+				sawPasskeySkip.Store(true)
+				if got := r.URL.Query().Get("state"); got != oauthState {
+					t.Fatalf("passkey skip state = %q, want %q", got, oauthState)
+				}
+				http.Redirect(w, r, redirectURI+"?code="+oauthCode+"&state="+oauthState, http.StatusFound)
+
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer idSrv.Close()
+
+		appSrv = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/sign_in":
+				sawAppSignIn.Store(true)
+				http.SetCookie(w, &http.Cookie{
+					Name:     "_oauth_state",
+					Value:    oauthState,
+					Path:     "/",
+					HttpOnly: true,
+					Secure:   true,
+				})
+				http.Redirect(w, r, idSrv.URL+"/oauth/authorize?client_id="+clientID+"&state="+oauthState, http.StatusFound)
+
+			case "/auth/mfid/callback":
+				sawCallback.Store(true)
+				stateCookie, cErr := r.Cookie("_oauth_state")
+				if cErr != nil || stateCookie.Value != oauthState {
+					t.Fatalf("missing or wrong _oauth_state cookie: %v", cErr)
+				}
+				if got := r.URL.Query().Get("code"); got != oauthCode {
+					t.Fatalf("callback code = %q, want %q", got, oauthCode)
+				}
+				http.SetCookie(w, &http.Cookie{
+					Name:     "_mf_session",
+					Value:    "spa-session-ok",
+					Path:     "/",
+					HttpOnly: true,
+					Secure:   true,
+				})
+				http.Redirect(w, r, "/accounts", http.StatusFound)
+
+			case "/accounts":
+				sessCookie, cErr := r.Cookie("_mf_session")
+				if cErr != nil || sessCookie.Value != "spa-session-ok" {
+					http.Redirect(w, r, "/sign_in", http.StatusFound)
+					return
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`<html><body data-mf-authenticated="true"><div id="accounts_summary">OK</div></body></html>`))
+
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer appSrv.Close()
+
+		c, newErr := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   appSrv.URL,
+				IDBaseURL: idSrv.URL,
+			},
+			HTTPClient: newTestTLSClient(appSrv, idSrv),
+			Clock:      clk,
+		})
+		if newErr != nil {
+			t.Fatalf("New() error = %v", newErr)
+		}
+
+		creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: seed}
+		if signInErr := c.SignIn(t.Context(), creds); signInErr != nil {
+			t.Fatalf("SignIn() error = %v, want nil", signInErr)
+		}
+
+		if !sawAppSignIn.Load() || !sawOAuthAuth.Load() || !sawEmailPost.Load() || !sawPasswordPost.Load() || !sawTOTPPost.Load() || !sawPasskeySkip.Load() || !sawCallback.Load() {
+			t.Fatalf("missing expected flow steps: appSignIn=%v oauth=%v email=%v pw=%v totp=%v passkeySkip=%v callback=%v",
+				sawAppSignIn.Load(), sawOAuthAuth.Load(), sawEmailPost.Load(), sawPasswordPost.Load(), sawTOTPPost.Load(), sawPasskeySkip.Load(), sawCallback.Load())
+		}
+		if creds.emailCalls.Load() != 1 || creds.passCalls.Load() != 1 || creds.totpCalls.Load() != 1 {
+			t.Fatalf("credential calls = (email=%d pass=%d totp=%d), want (1, 1, 1)",
+				creds.emailCalls.Load(), creds.passCalls.Load(), creds.totpCalls.Load())
+		}
+	})
+
+	t.Run("invalid email on SPA email stage does not read password or TOTP", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-1", "js-no-auth-sessions-new", `{"state":"s1"}`, `""`, "null")))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/email":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-1b", "js-no-auth-sessions-new", `{"state":"s1"}`, `""`, "null")))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, newErr := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client(), Clock: clk})
+		if newErr != nil {
+			t.Fatalf("New() error = %v", newErr)
+		}
+		creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: seed}
+		signInErr := c.SignIn(t.Context(), creds)
+		if !errors.Is(signInErr, ErrInvalidCredentials) {
+			t.Fatalf("SignIn() error = %v, want %v", signInErr, ErrInvalidCredentials)
+		}
+		if creds.passCalls.Load() != 0 || creds.totpCalls.Load() != 0 {
+			t.Fatalf("unexpected password/totp calls: pass=%d totp=%d", creds.passCalls.Load(), creds.totpCalls.Load())
+		}
+	})
+
+	t.Run("invalid password on SPA password stage does not read TOTP", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-1", "js-no-auth-sessions-new", `{"state":"s1"}`, `""`, "null")))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/email":
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-2", "js-no-auth-sessions-password", `{"state":"s1"}`, `""`, fmt.Sprintf("%q", userEmail))))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-2b", "js-no-auth-sessions-password", `{"state":"s1"}`, `""`, fmt.Sprintf("%q", userEmail))))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, newErr := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client(), Clock: clk})
+		if newErr != nil {
+			t.Fatalf("New() error = %v", newErr)
+		}
+		creds := &stubSecretStore{email: userEmail, password: "wrong-password", totpSeed: seed}
+		signInErr := c.SignIn(t.Context(), creds)
+		if !errors.Is(signInErr, ErrInvalidCredentials) {
+			t.Fatalf("SignIn() error = %v, want %v", signInErr, ErrInvalidCredentials)
+		}
+		if creds.totpCalls.Load() != 0 {
+			t.Fatalf("TOTPSeed calls = %d, want 0", creds.totpCalls.Load())
+		}
+	})
+
+	t.Run("invalid TOTP on SPA TOTP stage returns ErrInvalidTOTP", func(t *testing.T) {
+		srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-1", "js-no-auth-sessions-new", `{"state":"s1"}`, `""`, "null")))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in/email":
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-2", "js-no-auth-sessions-password", `{"state":"s1"}`, `""`, fmt.Sprintf("%q", userEmail))))
+			case r.Method == http.MethodPost && r.URL.Path == "/sign_in":
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-3", "js-no-auth-two-factor-auths-totp", `{"state":"s1"}`, `""`, "null")))
+			case r.Method == http.MethodPost && r.URL.Path == "/two_factor_auth":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-3b", "js-no-auth-two-factor-auths-totp", `{"state":"s1"}`, `""`, "null")))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		c, newErr := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client(), Clock: clk})
+		if newErr != nil {
+			t.Fatalf("New() error = %v", newErr)
+		}
+		creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: seed}
+		signInErr := c.SignIn(t.Context(), creds)
+		if !errors.Is(signInErr, ErrInvalidTOTP) {
+			t.Fatalf("SignIn() error = %v, want %v", signInErr, ErrInvalidTOTP)
+		}
+	})
+
+	t.Run("interactive SPA stages return ErrInteractiveChallenge", func(t *testing.T) {
+		for _, stageID := range []string{"js-no-auth-email-otp-show", "js-no-auth-two-factor-auths-sms"} {
+			t.Run(stageID, func(t *testing.T) {
+				srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					switch {
+					case r.Method == http.MethodGet && r.URL.Path == "/sign_in":
+						_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-1", "js-no-auth-sessions-new", `{"state":"s1"}`, `""`, "null")))
+					case r.Method == http.MethodPost && r.URL.Path == "/sign_in/email":
+						_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-2", "js-no-auth-sessions-password", `{"state":"s1"}`, `""`, fmt.Sprintf("%q", userEmail))))
+					case r.Method == http.MethodPost && r.URL.Path == "/sign_in":
+						_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-chal", stageID, `{"state":"s1"}`, `""`, "null")))
+					default:
+						http.NotFound(w, r)
+					}
+				}))
+				defer srv.Close()
+
+				c, newErr := New(Config{Endpoints: Endpoints{BaseURL: srv.URL}, HTTPClient: srv.Client(), Clock: clk})
+				if newErr != nil {
+					t.Fatalf("New() error = %v", newErr)
+				}
+				creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: seed}
+				signInErr := c.SignIn(t.Context(), creds)
+				if !errors.Is(signInErr, ErrInteractiveChallenge) {
+					t.Fatalf("SignIn() error = %v, want %v", signInErr, ErrInteractiveChallenge)
+				}
+			})
+		}
+	})
+
+	t.Run("off-origin redirect during OAuth initiation is rejected without hitting evil origin", func(t *testing.T) {
+		var evilCalls atomic.Int32
+		evilSrv := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {
+			evilCalls.Add(1)
+		}))
+		defer evilSrv.Close()
+
+		idSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = w.Write([]byte(renderMFIDSPAPage("csrf-uninit", "js-no-auth-sessions-new", "{}", `""`, "null")))
+		}))
+		defer idSrv.Close()
+
+		appSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Redirect(w, r, evilSrv.URL+"/phish", http.StatusFound)
+		}))
+		defer appSrv.Close()
+
+		c, newErr := New(Config{
+			Endpoints: Endpoints{
+				BaseURL:   appSrv.URL,
+				IDBaseURL: idSrv.URL,
+			},
+			HTTPClient: newTestTLSClient(appSrv, idSrv, evilSrv),
+			Clock:      clk,
+		})
+		if newErr != nil {
+			t.Fatalf("New() error = %v", newErr)
+		}
+		creds := &stubSecretStore{email: userEmail, password: userPassword, totpSeed: seed}
+		signInErr := c.SignIn(t.Context(), creds)
+		if !errors.Is(signInErr, errDisallowedOrigin) {
+			t.Fatalf("SignIn() error = %v, want %v", signInErr, errDisallowedOrigin)
+		}
+		if evilCalls.Load() != 0 {
+			t.Fatalf("evil server received %d requests, want 0", evilCalls.Load())
+		}
+		if creds.emailCalls.Load() != 0 || creds.passCalls.Load() != 0 || creds.totpCalls.Load() != 0 {
+			t.Fatalf("credentials accessed despite disallowed OAuth redirect: email=%d pass=%d totp=%d",
+				creds.emailCalls.Load(), creds.passCalls.Load(), creds.totpCalls.Load())
+		}
+	})
+}

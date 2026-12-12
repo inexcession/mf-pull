@@ -81,6 +81,29 @@ func (c *Client) SignIn(ctx context.Context, creds secrets.Store) error {
 		return c.scrubber.ScrubError(fmt.Errorf("sign-in page returned status %d", res1.statusCode))
 	}
 
+	spa1 := extractMFIDSPAPage(res1.body)
+	if spa1.stage == mfidStageEmail && len(spa1.authorizationParams) == 0 && !sameOrigin(c.baseURL, c.idURL) {
+		appSignInURL := joinEndpointURL(c.baseURL, c.endpoints.SignInPath)
+		appRes, appErr := c.doAndRead(signInCtx, http.MethodGet, appSignInURL, nil, nil)
+		if appErr != nil {
+			return appErr
+		}
+		if isInteractiveChallenge(appRes.body) {
+			return ErrInteractiveChallenge
+		}
+		if appRes.statusCode >= http.StatusBadRequest {
+			return c.scrubber.ScrubError(fmt.Errorf("app sign-in page returned status %d", appRes.statusCode))
+		}
+		res1 = appRes
+		spa1 = extractMFIDSPAPage(res1.body)
+	}
+
+	switch spa1.stage {
+	case mfidStageEmail, mfidStagePassword, mfidStageTOTP, mfidStagePasskeyPromo:
+		return c.signInMFIDSPA(ctx, signInCtx, creds, res1, spa1)
+	case mfidStageNone:
+	}
+
 	form1 := extractPasswordForm(res1.body)
 	if !form1.found {
 		return c.scrubber.ScrubError(errors.New("sign-in page does not contain a password form"))
@@ -209,4 +232,206 @@ func (c *Client) submitTOTP(
 	}
 
 	return nil
+}
+
+func (c *Client) signInMFIDSPA(
+	ctx context.Context,
+	signInCtx context.Context,
+	creds secrets.Store,
+	res httpResult,
+	spa mfidSPAPage,
+) error {
+	var email string
+	var err error
+
+	if spa.stage == mfidStageEmail {
+		email, err = creds.Email(ctx)
+		if err != nil {
+			return c.scrubber.ScrubError(fmt.Errorf("retrieve email: %w", err))
+		}
+		c.scrubber.Add(email)
+
+		emailPostURL := joinEndpointURL(c.idURL, "/sign_in/email")
+		if err = c.validateSignInDestination(emailPostURL, "email form"); err != nil {
+			return err
+		}
+
+		emailVals := buildMFIDSPAFormValues(spa)
+		emailVals.Set("mfid_user[email]", email)
+		emailVals.Set("mfid_user[password]", "")
+
+		res, err = c.doAndRead(signInCtx, http.MethodPost, emailPostURL, nil, emailVals)
+		if err != nil {
+			return err
+		}
+		if isInteractiveChallenge(res.body) {
+			return ErrInteractiveChallenge
+		}
+		if res.statusCode == http.StatusUnauthorized || res.statusCode == http.StatusForbidden {
+			return ErrInvalidCredentials
+		}
+		if res.statusCode >= http.StatusBadRequest {
+			return c.scrubber.ScrubError(fmt.Errorf("email submit failed with status %d", res.statusCode))
+		}
+
+		spa = extractMFIDSPAPage(res.body)
+		if spa.stage == mfidStageEmail {
+			return ErrInvalidCredentials
+		}
+	}
+
+	switch spa.stage {
+	case mfidStagePassword:
+		submitEmail := spa.emailValue
+		if submitEmail != "" {
+			c.scrubber.Add(submitEmail)
+		} else {
+			if email == "" {
+				email, err = creds.Email(ctx)
+				if err != nil {
+					return c.scrubber.ScrubError(fmt.Errorf("retrieve email: %w", err))
+				}
+				c.scrubber.Add(email)
+			}
+			submitEmail = email
+		}
+
+		pwPostURL := joinEndpointURL(c.idURL, c.endpoints.SignInPath)
+		if err = c.validateSignInDestination(pwPostURL, "password form"); err != nil {
+			return err
+		}
+
+		password, pwErr := creds.Password(ctx)
+		if pwErr != nil {
+			return c.scrubber.ScrubError(fmt.Errorf("retrieve password: %w", pwErr))
+		}
+		c.scrubber.Add(password)
+
+		pwVals := buildMFIDSPAFormValues(spa)
+		pwVals.Set("mfid_user[email]", submitEmail)
+		pwVals.Set("mfid_user[password]", password)
+
+		res, err = c.doAndRead(signInCtx, http.MethodPost, pwPostURL, nil, pwVals)
+		if err != nil {
+			return err
+		}
+		if isInteractiveChallenge(res.body) {
+			return ErrInteractiveChallenge
+		}
+		if res.statusCode == http.StatusUnauthorized || res.statusCode == http.StatusForbidden {
+			return ErrInvalidCredentials
+		}
+
+		spa = extractMFIDSPAPage(res.body)
+		switch {
+		case spa.stage == mfidStageTOTP:
+			res, spa, err = c.submitMFIDSPATOTP(ctx, signInCtx, creds, spa)
+			if err != nil {
+				return err
+			}
+		case spa.stage == mfidStagePasskeyPromo:
+		case isTOTPPage(res.body):
+			if err = c.submitTOTP(ctx, signInCtx, creds, res); err != nil {
+				return err
+			}
+			return c.CheckSession(ctx)
+		case spa.stage == mfidStagePassword || spa.stage == mfidStageEmail || isSignInPage(res.body) || hasAuthErrorIndicator(res.body):
+			return ErrInvalidCredentials
+		case res.statusCode >= http.StatusBadRequest:
+			return c.scrubber.ScrubError(fmt.Errorf("password submit failed with status %d", res.statusCode))
+		}
+	case mfidStageTOTP:
+		res, spa, err = c.submitMFIDSPATOTP(ctx, signInCtx, creds, spa)
+		if err != nil {
+			return err
+		}
+	case mfidStageNone, mfidStageEmail, mfidStagePasskeyPromo:
+	}
+
+	if spa.stage == mfidStagePasskeyPromo {
+		skipURL := joinEndpointURL(c.idURL, "/passkey_promotion/finalize_passkey_setup")
+		if spa.authParamsQuery != "" {
+			skipURL += "?" + spa.authParamsQuery
+		}
+		if err = c.validateSignInDestination(skipURL, "passkey promotion skip"); err != nil {
+			return err
+		}
+		res, err = c.doAndRead(signInCtx, http.MethodGet, skipURL, nil, nil)
+		if err != nil {
+			return err
+		}
+		if isInteractiveChallenge(res.body) {
+			return ErrInteractiveChallenge
+		}
+		if res.statusCode >= http.StatusBadRequest {
+			return c.scrubber.ScrubError(fmt.Errorf("passkey promotion skip failed with status %d", res.statusCode))
+		}
+	}
+
+	return c.CheckSession(ctx)
+}
+
+func (c *Client) submitMFIDSPATOTP(
+	ctx context.Context,
+	signInCtx context.Context,
+	creds secrets.Store,
+	spa mfidSPAPage,
+) (httpResult, mfidSPAPage, error) {
+	totpPostURL := joinEndpointURL(c.idURL, "/two_factor_auth")
+	if err := c.validateSignInDestination(totpPostURL, "totp form"); err != nil {
+		return httpResult{}, mfidSPAPage{}, err
+	}
+
+	seed, err := creds.TOTPSeed(ctx)
+	if err != nil {
+		return httpResult{}, mfidSPAPage{}, c.scrubber.ScrubError(fmt.Errorf("retrieve totp seed: %w", err))
+	}
+	c.scrubber.Add(seed)
+
+	code, err := totp.Generate(seed, c.clock.Now())
+	if err != nil {
+		return httpResult{}, mfidSPAPage{}, c.scrubber.ScrubError(fmt.Errorf("generate totp code: %w", err))
+	}
+	c.scrubber.Add(code)
+
+	totpVals := buildMFIDSPAFormValues(spa)
+	totpVals.Set("otp_attempt", code)
+
+	res3, err := c.doAndRead(signInCtx, http.MethodPost, totpPostURL, nil, totpVals)
+	if err != nil {
+		return httpResult{}, mfidSPAPage{}, err
+	}
+	if isInteractiveChallenge(res3.body) {
+		return httpResult{}, mfidSPAPage{}, ErrInteractiveChallenge
+	}
+
+	spa3 := extractMFIDSPAPage(res3.body)
+	if res3.statusCode == http.StatusUnauthorized ||
+		res3.statusCode == http.StatusForbidden ||
+		spa3.stage == mfidStageTOTP ||
+		spa3.stage == mfidStageEmail ||
+		spa3.stage == mfidStagePassword ||
+		(spa3.stage == mfidStageNone && (isTOTPPage(res3.body) || isSignInPage(res3.body))) ||
+		hasAuthErrorIndicator(res3.body) {
+		return httpResult{}, mfidSPAPage{}, ErrInvalidTOTP
+	}
+	if res3.statusCode >= http.StatusBadRequest {
+		return httpResult{}, mfidSPAPage{}, c.scrubber.ScrubError(fmt.Errorf("totp submit failed with status %d", res3.statusCode))
+	}
+
+	return res3, spa3, nil
+}
+
+func buildMFIDSPAFormValues(spa mfidSPAPage) url.Values {
+	vals := url.Values{}
+	vals.Set("_method", "post")
+	if spa.csrfToken != "" {
+		vals.Set("authenticity_token", spa.csrfToken)
+	}
+	for k, v := range spa.authorizationParams {
+		if v != "" {
+			vals.Set(k, v)
+		}
+	}
+	return vals
 }

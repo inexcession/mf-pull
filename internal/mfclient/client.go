@@ -253,6 +253,8 @@ func (c *Client) confirmedAuthFormTargets() []*url.URL {
 		c.endpoints.SignInPath,
 		c.endpoints.PasswordSubmitPath,
 		c.endpoints.TOTPSubmitPath,
+		"/sign_in/email",
+		"/two_factor_auth",
 		"/oauth/authorize",
 		"/totp",
 		"/two_factor",

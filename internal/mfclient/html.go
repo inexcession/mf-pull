@@ -1,10 +1,29 @@
 package mfclient
 
 import (
+	"encoding/json"
 	"strings"
 
 	"golang.org/x/net/html"
 )
+
+type mfidSPAStage string
+
+const (
+	mfidStageNone         mfidSPAStage = ""
+	mfidStageEmail        mfidSPAStage = "js-no-auth-sessions-new"
+	mfidStagePassword     mfidSPAStage = "js-no-auth-sessions-password" //nolint:gosec // G101: DOM element ID for Money Forward ID React SPA stage
+	mfidStageTOTP         mfidSPAStage = "js-no-auth-two-factor-auths-totp"
+	mfidStagePasskeyPromo mfidSPAStage = "js-mfid-users-passkey-promotions-show" //nolint:gosec // G101: DOM element ID for Money Forward ID React SPA stage
+)
+
+type mfidSPAPage struct {
+	stage               mfidSPAStage
+	csrfToken           string
+	authorizationParams map[string]string
+	authParamsQuery     string
+	emailValue          string
+}
 
 type parsedForm struct {
 	found         bool
@@ -20,6 +39,7 @@ type pageSignals struct {
 	hasAuthenticatedAttr bool
 	hasErrorAttr         bool
 	mfPage               string
+	mainID               string
 	hasPasswordInput     bool
 	hasSignInFormAction  bool
 	title                string
@@ -377,6 +397,10 @@ func extractPageSignals(body string) pageSignals {
 			isCSRFMeta := false
 			isCSRFInput := false
 			switch n.Data {
+			case "main":
+				if idVal, ok := attrValue(n, "id"); ok && idVal != "" && signals.mainID == "" {
+					signals.mainID = strings.ToLower(idVal)
+				}
 			case "meta":
 				metaName, _ := attrValue(n, "name")
 				isCSRFMeta = strings.EqualFold(metaName, "csrf-token")
@@ -442,7 +466,7 @@ func isInteractiveChallenge(body string) bool {
 }
 
 func isInteractiveChallengeSignals(s pageSignals) bool {
-	if s.hasChallengeAttr {
+	if s.hasChallengeAttr || isMFIDInteractiveChallengeMainID(s.mainID) {
 		return true
 	}
 	return containsAny(s.searchable,
@@ -463,7 +487,7 @@ func isTOTPPage(body string) bool {
 }
 
 func isTOTPPageSignals(s pageSignals) bool {
-	if s.mfPage == "totp" || s.mfPage == "two_factor" {
+	if s.mfPage == "totp" || s.mfPage == "two_factor" || s.mainID == string(mfidStageTOTP) {
 		return true
 	}
 	return containsAny(s.searchable,
@@ -485,10 +509,12 @@ func isSignInPage(body string) bool {
 }
 
 func isSignInPageSignals(s pageSignals) bool {
-	if isTOTPPageSignals(s) {
+	if isTOTPPageSignals(s) || s.mainID == string(mfidStagePasskeyPromo) {
 		return false
 	}
 	if s.mfPage == "sign_in" ||
+		s.mainID == string(mfidStageEmail) ||
+		s.mainID == string(mfidStagePassword) ||
 		s.hasPasswordInput ||
 		s.hasSignInFormAction ||
 		strings.Contains(s.searchable, "mfid_user") {
@@ -583,4 +609,89 @@ func hasAuthErrorIndicator(body string) bool {
 		"authentication failed",
 		"login failed",
 	)
+}
+
+func isMFIDInteractiveChallengeMainID(id string) bool {
+	switch strings.ToLower(strings.TrimSpace(id)) {
+	case "js-no-auth-email-otp-show",
+		"js-no-auth-email-verifications-new",
+		"js-no-auth-two-factor-auths-sms",
+		"js-no-auth-two-factor-auths-recovery":
+		return true
+	default:
+		return false
+	}
+}
+
+func extractMFIDSPAPage(body string) mfidSPAPage {
+	doc := parseHTML(body)
+	if doc == nil {
+		return mfidSPAPage{}
+	}
+
+	page := mfidSPAPage{
+		csrfToken: extractMetaCSRFTokenFromDoc(doc),
+	}
+
+	for n := range doc.Descendants() {
+		if n.Type != html.ElementNode {
+			continue
+		}
+		if n.Data == "main" && page.stage == mfidStageNone {
+			if idVal, ok := attrValue(n, "id"); ok {
+				switch mfidSPAStage(strings.ToLower(idVal)) {
+				case mfidStageEmail:
+					page.stage = mfidStageEmail
+				case mfidStagePassword:
+					page.stage = mfidStagePassword
+				case mfidStageTOTP:
+					page.stage = mfidStageTOTP
+				case mfidStagePasskeyPromo:
+					page.stage = mfidStagePasskeyPromo
+				case mfidStageNone:
+				}
+			}
+			continue
+		}
+		if n.Data == "script" {
+			scriptText := nodeText(n)
+			if !strings.Contains(scriptText, "gon.") {
+				continue
+			}
+			var rawParams map[string]any
+			if decodeGonJSONValue(scriptText, "gon.authorizationParams=", &rawParams) && len(rawParams) > 0 {
+				if page.authorizationParams == nil {
+					page.authorizationParams = make(map[string]string, len(rawParams))
+				}
+				for k, v := range rawParams {
+					if s, ok := v.(string); ok && s != "" {
+						page.authorizationParams[k] = s
+					}
+				}
+			}
+			var queryStr string
+			if decodeGonJSONValue(scriptText, "gon.authorizationParamsQueryString=", &queryStr) && queryStr != "" {
+				page.authParamsQuery = queryStr
+			}
+			var emailPtr *string
+			if decodeGonJSONValue(scriptText, "gon.emailValue=", &emailPtr) && emailPtr != nil && *emailPtr != "" {
+				page.emailValue = *emailPtr
+			}
+		}
+	}
+
+	return page
+}
+
+func decodeGonJSONValue(scriptText, prefix string, dst any) bool {
+	idx := strings.Index(scriptText, prefix)
+	if idx == -1 {
+		return false
+	}
+	rest := strings.TrimSpace(scriptText[idx+len(prefix):])
+	if rest == "" {
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(rest))
+	return dec.Decode(dst) == nil
 }
