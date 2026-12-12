@@ -110,12 +110,19 @@ func loadLiveDotenv(t *testing.T, paths ...string) {
 		if err != nil {
 			continue
 		}
+		envDir := filepath.Dir(path)
+		if absPath, absErr := filepath.Abs(path); absErr == nil {
+			envDir = filepath.Dir(absPath)
+		}
 		for k, v := range values {
 			if k == "MF_LIVE_TEST" || k == "MF_LIVE_REFRESH" {
 				continue
 			}
 			if _, exists := os.LookupEnv(k); exists {
 				continue
+			}
+			if (k == "MF_STATE_DIR" || k == "MF_SECRETS_DIR") && v != "" && !filepath.IsAbs(v) {
+				v = filepath.Clean(filepath.Join(envDir, v))
 			}
 			t.Setenv(k, v)
 		}
@@ -312,6 +319,35 @@ func TestLiveOptInGateOffline(t *testing.T) {
 		}
 		if got := os.Getenv("MF_TOTP_SEED"); got != "JBSWY3DPEHPK3PXP" {
 			subT.Fatalf("MF_TOTP_SEED = %q, want %q", got, "JBSWY3DPEHPK3PXP")
+		}
+	})
+
+	t.Run("relative MF_STATE_DIR and MF_SECRETS_DIR resolve against dotenv directory", func(subT *testing.T) {
+		unsetLiveTestEnv(subT, "MF_STATE_DIR", "MF_SECRETS_DIR")
+		rootDir := subT.TempDir()
+		pkgDir := filepath.Join(rootDir, "internal", "runner")
+		if mkErr := os.MkdirAll(pkgDir, 0o755); mkErr != nil {
+			subT.Fatalf("MkdirAll: %v", mkErr)
+		}
+		subT.Chdir(pkgDir)
+
+		absSecrets := filepath.Join(subT.TempDir(), "abs-secrets")
+		envContent := strings.Join([]string{
+			"MF_STATE_DIR=./state",
+			"MF_SECRETS_DIR=" + absSecrets,
+		}, "\n") + "\n"
+		if writeErr := os.WriteFile(filepath.Join(rootDir, ".env"), []byte(envContent), 0o600); writeErr != nil {
+			subT.Fatalf("write .env: %v", writeErr)
+		}
+
+		loadLiveDotenv(subT, "../../.env")
+
+		wantState := filepath.Join(rootDir, "state")
+		if got := os.Getenv("MF_STATE_DIR"); got != wantState {
+			subT.Fatalf("MF_STATE_DIR = %q, want %q", got, wantState)
+		}
+		if got := os.Getenv("MF_SECRETS_DIR"); got != absSecrets {
+			subT.Fatalf("MF_SECRETS_DIR = %q, want %q", got, absSecrets)
 		}
 	})
 }
